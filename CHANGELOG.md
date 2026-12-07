@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > IMPORTANT FOR DOCKER USERS: Starting with v1.0.0, the ViTransfer Docker image moved from `crypt010/vitransfer` to `mansivisuals/vitransfer`. If you are upgrading an existing install, update your Docker Compose, Quadlet, and manual `docker pull` or `podman pull` commands to use the new repository.
 
+## [1.4.10] - 2026-12-07
+
+Security release: dependency updates.
+
+### Security
+- Bump cross-spawn to 7.1.2
+- deps: bump the npm group across 1 directory with 14 updates (#151)
+- Bump dompurify to 3.5.1 and minimatch to 11.0.11
+
 ## [1.4.9] - 2026-11-30
 
 Security release: dependency updates.

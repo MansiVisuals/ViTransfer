@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, Suspense, useEffect, useRef } from 'react'
+import { useState, Suspense, useEffect } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { useTranslations } from 'next-intl'
 import Link from 'next/link'
@@ -15,15 +15,15 @@ import type { PublicKeyCredentialRequestOptionsJSON } from '@simplewebauthn/brow
 import { logError, logMessage } from '@/lib/logging'
 import { setTokens, clearTokens } from '@/lib/token-store'
 import BrandLogo from '@/components/BrandLogo'
+import { safeReturnPath } from '@/lib/return-url'
 
 function LoginForm() {
   const t = useTranslations('auth')
   const tc = useTranslations('common')
   const router = useRouter()
   const searchParams = useSearchParams()
-  const rawReturnUrl = searchParams?.get('returnUrl') || '/admin/projects'
-  // SECURITY: Only allow relative paths — prevents javascript: and open redirect attacks
-  const returnUrl = rawReturnUrl.startsWith('/') && !rawReturnUrl.startsWith('//') ? rawReturnUrl : '/admin/projects'
+  // SECURITY: Only allow same-origin paths — prevents javascript: and open redirect attacks
+  const returnUrl = safeReturnPath(searchParams?.get('returnUrl'))
   const sessionExpired = searchParams?.get('sessionExpired') === 'true'
 
   const [email, setEmail] = useState('')
@@ -32,7 +32,6 @@ function LoginForm() {
   const [loading, setLoading] = useState(false)
   const [passkeyLoading, setPasskeyLoading] = useState(false)
   const [conditionalUISupported, setConditionalUISupported] = useState(false)
-  const conditionalAbortController = useRef<AbortController | null>(null)
 
   // Start conditional UI (passkey autofill) on mount if supported
   useEffect(() => {
@@ -64,9 +63,6 @@ function LoginForm() {
         }
 
         const { options, sessionId }: { options: PublicKeyCredentialRequestOptionsJSON; sessionId?: string } = await optionsRes.json()
-
-        // Create abort controller for cleanup
-        conditionalAbortController.current = new AbortController()
 
         // Start conditional authentication (will show passkey in autofill dropdown)
         const assertion = await startAuthentication({
@@ -122,8 +118,6 @@ function LoginForm() {
 
     return () => {
       mounted = false
-      // Abort any pending conditional UI request
-      conditionalAbortController.current?.abort()
     }
   }, [router, returnUrl, t])
 

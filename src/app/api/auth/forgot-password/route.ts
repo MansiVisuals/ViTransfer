@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
+import crypto from 'crypto'
 import { prisma } from '@/lib/db'
-import { rateLimit } from '@/lib/rate-limit'
+import { rateLimit, rateLimitByIp } from '@/lib/rate-limit'
+import { isSmtpConfigured } from '@/lib/settings'
 import { safeParseBodyTolerant } from '@/lib/validation'
 import { generatePasswordResetToken, buildPasswordResetUrl } from '@/lib/password-reset'
 import { sendPasswordResetEmail } from '@/lib/email'
@@ -14,6 +16,18 @@ import { logError, logMessage } from '@/lib/logging'
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
 
+const MIN_RESPONSE_DELAY_MS = 800
+const MAX_RESPONSE_DELAY_MS = 2000
+
+// Known and unknown accounts answer after the same randomised delay.
+async function waitForResponseDelay(startTime: number): Promise<void> {
+  const target = crypto.randomInt(MIN_RESPONSE_DELAY_MS, MAX_RESPONSE_DELAY_MS + 1)
+  const elapsed = Date.now() - startTime
+  if (elapsed < target) {
+    await new Promise((resolve) => setTimeout(resolve, target - elapsed))
+  }
+}
+
 /**
  * POST /api/auth/forgot-password
  * SECURITY: Always returns success to prevent email enumeration.
@@ -23,7 +37,7 @@ export async function POST(request: NextRequest) {
   const messages = await loadLocaleMessages(locale).catch(() => null)
   const authMessages = messages?.auth || {}
 
-  const rateLimitResult = await rateLimit(request, {
+  const rateLimitResult = await rateLimitByIp(request, {
     windowMs: 15 * 60 * 1000,
     maxRequests: 3,
     message: authMessages.tooManyPasswordResetRequests || 'Too many password reset requests. Please try again later.',
@@ -78,19 +92,31 @@ export async function POST(request: NextRequest) {
       return successResponse
     }
 
-    const user = await prisma.user.findFirst({
-      where: {
-        OR: [
-          { email: { equals: email, mode: 'insensitive' } },
-          { username: { equals: email, mode: 'insensitive' } },
-        ],
-      },
-      select: {
-        id: true,
-        email: true,
-        name: true,
-      },
-    })
+    const startTime = Date.now()
+
+    // The case-insensitive match treats %, _ and a backslash as pattern characters,
+    // so rows are compared again and an input with a backslash matches nothing.
+    const typed = email.toLowerCase()
+    const candidates = email.includes('\\')
+      ? []
+      : await prisma.user.findMany({
+          where: {
+            OR: [
+              { email: { equals: email, mode: 'insensitive' } },
+              { username: { equals: email, mode: 'insensitive' } },
+            ],
+          },
+          select: {
+            id: true,
+            email: true,
+            username: true,
+            name: true,
+          },
+          orderBy: { createdAt: 'asc' },
+        })
+    const user = candidates.find(
+      (candidate) => candidate.email.toLowerCase() === typed || candidate.username?.toLowerCase() === typed
+    )
 
     if (!user) {
       await logSecurityEvent({
@@ -101,15 +127,11 @@ export async function POST(request: NextRequest) {
           email,
         },
       })
+      await waitForResponseDelay(startTime)
       return successResponse
     }
 
-    const settings = await prisma.settings.findFirst()
-    const smtpConfigured = !!(
-      settings?.smtpServer &&
-      settings?.smtpPort &&
-      settings?.smtpFromAddress
-    )
+    const smtpConfigured = await isSmtpConfigured()
 
     // Log the reset request
     await logSecurityEvent({
@@ -125,7 +147,6 @@ export async function POST(request: NextRequest) {
     const token = generatePasswordResetToken({
       userId: user.id,
       userEmail: user.email,
-      expiresInMinutes: 30,
     })
 
     // Build reset URL from configured app domain only (prevents host-header poisoning)
@@ -141,41 +162,43 @@ export async function POST(request: NextRequest) {
           reason: 'App domain not configured',
         },
       })
+      await waitForResponseDelay(startTime)
       return successResponse
     }
     const resetUrl = buildPasswordResetUrl(appUrl, token)
 
     if (smtpConfigured) {
-      try {
-        await sendPasswordResetEmail({
-          adminEmail: user.email,
-          adminName: user.name || 'Admin',
-          resetUrl,
-        })
+      const ipAddress = getClientIpAddress(request)
 
-        await logSecurityEvent({
+      // Not awaited: the response must not depend on how long the mail server takes.
+      void sendPasswordResetEmail({
+        adminEmail: user.email,
+        adminName: user.name || 'Admin',
+        resetUrl,
+      }).then(
+        () => logSecurityEvent({
           type: 'ADMIN_PASSWORD_RESET_EMAIL_SENT',
           severity: 'INFO',
-          ipAddress: getClientIpAddress(request),
+          ipAddress,
           details: {
             userId: user.id,
             email: user.email,
           },
-        })
-      } catch (emailError) {
-        logError(`[PASSWORD_RESET] Email send error for userId ${user.id}`, emailError)
-        await logSecurityEvent({
-          type: 'ADMIN_PASSWORD_RESET_EMAIL_FAILED',
-          severity: 'WARNING',
-          ipAddress: getClientIpAddress(request),
-          details: {
-            userId: user.id,
-            email: user.email,
-            error: emailError instanceof Error ? emailError.message : 'Unknown error',
-          },
-        })
-        // Still return success to prevent info leak
-      }
+        }),
+        (emailError) => {
+          logError(`[PASSWORD_RESET] Email send error for userId ${user.id}`, emailError)
+          return logSecurityEvent({
+            type: 'ADMIN_PASSWORD_RESET_EMAIL_FAILED',
+            severity: 'WARNING',
+            ipAddress,
+            details: {
+              userId: user.id,
+              email: user.email,
+              error: emailError instanceof Error ? emailError.message : 'Unknown error',
+            },
+          })
+        }
+      )
     } else {
       logMessage(`[PASSWORD_RESET] SMTP not configured, reset token generated but email not sent (userId=${user.id})`)
       await logSecurityEvent({
@@ -190,6 +213,7 @@ export async function POST(request: NextRequest) {
       })
     }
 
+    await waitForResponseDelay(startTime)
     return successResponse
   } catch (error) {
     logError('[PASSWORD_RESET] Error:', error)

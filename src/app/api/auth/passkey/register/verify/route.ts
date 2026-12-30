@@ -5,6 +5,7 @@ import { getClientIpAddress } from '@/lib/utils'
 import type { RegistrationResponseJSON } from '@simplewebauthn/browser'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
+import { safeParseBody } from '@/lib/validation'
 
 export const runtime = 'nodejs'
 
@@ -39,7 +40,9 @@ export async function POST(request: NextRequest) {
     const user = await requireApiAdmin(request)
     if (user instanceof Response) return user
 
-    const body = await request.json()
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data
     const response = (body || {}) as RegistrationResponseJSON
 
     const userAgent = request.headers.get('user-agent') || undefined

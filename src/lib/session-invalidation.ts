@@ -23,6 +23,21 @@ async function scanAndDeleteKeys(
   return keysToDelete.length
 }
 
+// Outlives any share token, so a pre-invalidation token cannot resurface.
+const SHARE_REVOKED_BEFORE_TTL_SECONDS = 400 * 24 * 60 * 60
+const SHARE_REVOKED_BEFORE_ALL_KEY = 'revoked:share_before:all'
+const shareRevokedBeforeProjectKey = (projectId: string) => `revoked:share_before:project:${projectId}`
+const shareRevokedBeforeRecipientKey = (recipientId: string) => `revoked:share_before:recipient:${recipientId}`
+
+// Older tokens are rejected by issue time alone. Session ids only cover a token issued
+// in the same second as the invalidation, so only recently recorded sessions are loaded.
+const SHARE_SESSION_ID_LOOKBACK_MS = 10 * 60 * 1000
+const recentShareSessionCutoff = () => new Date(Date.now() - SHARE_SESSION_ID_LOOKBACK_MS)
+
+// NONE-mode session ids are derived from project + IP and reused by every later
+// visit, so they are invalidated by issue time only, never by id.
+const isReusableSessionId = (sessionId: string) => sessionId.startsWith('none:')
+
 /**
  * Clear all rate limit counters (password attempts, etc.)
  *
@@ -59,8 +74,14 @@ export async function clearAllRateLimits(): Promise<number> {
  */
 export async function invalidateShareTokensByProject(projectId: string): Promise<number> {
   try {
+    await getRedis().setex(
+      shareRevokedBeforeProjectKey(projectId),
+      SHARE_REVOKED_BEFORE_TTL_SECONDS,
+      Date.now().toString()
+    )
+
     const sessions = await prisma.sharePageAccess.findMany({
-      where: { projectId },
+      where: { projectId, createdAt: { gte: recentShareSessionCutoff() } },
       select: { sessionId: true },
       distinct: ['sessionId']
     })
@@ -86,7 +107,14 @@ export async function invalidateShareTokensByProject(projectId: string): Promise
  */
 export async function invalidateAllShareSessions(): Promise<number> {
   try {
+    await getRedis().setex(
+      SHARE_REVOKED_BEFORE_ALL_KEY,
+      SHARE_REVOKED_BEFORE_TTL_SECONDS,
+      Date.now().toString()
+    )
+
     const sessions = await prisma.sharePageAccess.findMany({
+      where: { createdAt: { gte: recentShareSessionCutoff() } },
       select: { sessionId: true },
       distinct: ['sessionId']
     })
@@ -106,12 +134,41 @@ export async function invalidateAllShareSessions(): Promise<number> {
  * @returns true if session is revoked
  */
 export async function isShareSessionRevoked(sessionId: string): Promise<boolean> {
+  if (isReusableSessionId(sessionId)) return false
+
   try {
     const redis = getRedis()
     const exists = await redis.exists(`revoked:share_session:${sessionId}`)
     return exists === 1
   } catch (error) {
     logError('[SESSION_INVALIDATION] Error checking session revocation:', error)
+    return true // Fail closed: deny access if Redis is unavailable
+  }
+}
+
+/**
+ * Check if share access was invalidated, for the project, the recipient or
+ * globally, after a token was issued. Does not depend on the session having
+ * been recorded.
+ * @param projectId - The project the token belongs to
+ * @param issuedAtMs - When the token was issued (epoch ms)
+ * @param recipientId - The recipient the token was issued to, if any
+ * @returns true if the token predates an invalidation
+ */
+export async function isShareAccessRevokedSince(
+  projectId: string,
+  issuedAtMs: number,
+  recipientId?: string
+): Promise<boolean> {
+  try {
+    const keys = [shareRevokedBeforeProjectKey(projectId), SHARE_REVOKED_BEFORE_ALL_KEY]
+    if (recipientId) keys.push(shareRevokedBeforeRecipientKey(recipientId))
+
+    const cutoffs = await getRedis().mget(...keys)
+    const cutoff = Math.max(...cutoffs.map((value) => Number(value) || 0))
+    return issuedAtMs < cutoff
+  } catch (error) {
+    logError('[SESSION_INVALIDATION] Error checking share invalidation time:', error)
     return true // Fail closed: deny access if Redis is unavailable
   }
 }
@@ -138,10 +195,31 @@ export async function invalidateAdminSessions(userId: string): Promise<void> {
 }
 
 /**
- * Invalidate share sessions for a specific email across all projects
+ * Invalidate share tokens already issued to a project recipient.
  *
  * Use when:
- * - Email-based security concern (email compromised, etc.)
+ * - The recipient is removed from the project
+ * - The recipient's email changes
+ *
+ * @param recipientId - The project recipient whose tokens should stop working
+ */
+export async function invalidateShareTokensByRecipient(recipientId: string): Promise<void> {
+  try {
+    await getRedis().setex(
+      shareRevokedBeforeRecipientKey(recipientId),
+      SHARE_REVOKED_BEFORE_TTL_SECONDS,
+      Date.now().toString()
+    )
+  } catch (error) {
+    logError('[SESSION_INVALIDATION] Error invalidating recipient share tokens:', error)
+    throw error
+  }
+}
+
+/**
+ * Invalidate recorded share sessions for a specific email across all projects.
+ * Only sessions recorded by share analytics are found; pair with
+ * invalidateShareTokensByRecipient when a recipient loses access.
  *
  * @param email - The email address whose sessions should be invalidated
  * @returns Number of sessions invalidated
@@ -168,7 +246,8 @@ export async function invalidateSessionsByEmail(email: string): Promise<number> 
   }
 }
 
-async function revokeShareSessions(sessionIds: string[]): Promise<number> {
+async function revokeShareSessions(allSessionIds: string[]): Promise<number> {
+  const sessionIds = allSessionIds.filter((sessionId) => !isReusableSessionId(sessionId))
   if (sessionIds.length === 0) return 0
 
   const redis = getRedis()

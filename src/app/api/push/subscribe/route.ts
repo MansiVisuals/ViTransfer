@@ -5,6 +5,7 @@ import { NOTIFICATION_EVENT_TYPES } from '@/lib/external-notifications/constants
 import { rateLimit } from '@/lib/rate-limit'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
+import { safeParseBody } from '@/lib/validation'
 
 
 export const runtime = 'nodejs'
@@ -77,8 +78,10 @@ export async function POST(request: NextRequest) {
   if (rateLimitResult) return rateLimitResult
 
   try {
-    const body = await request.json()
-    const { endpoint, keys, deviceName, subscribedEvents } = body
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data
+    const { endpoint, keys, deviceName, subscribedEvents } = body ?? {}
 
     if (!endpoint || !keys?.p256dh || !keys?.auth) {
       return NextResponse.json(
@@ -87,10 +90,14 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    // Validate endpoint URL
+    // Push services only hand out https endpoints, and the server posts to this URL.
+    let endpointProtocol = ''
     try {
-      new URL(endpoint)
+      endpointProtocol = new URL(endpoint).protocol
     } catch {
+      endpointProtocol = ''
+    }
+    if (endpointProtocol !== 'https:') {
       return NextResponse.json(
         { error: webPushMessages.invalidEndpointUrl || 'Invalid endpoint URL' },
         { status: 400 }
@@ -172,8 +179,10 @@ export async function PATCH(request: NextRequest) {
   if (rateLimitResult) return rateLimitResult
 
   try {
-    const body = await request.json()
-    const { subscriptionId, deviceName, subscribedEvents } = body
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data
+    const { subscriptionId, deviceName, subscribedEvents } = body ?? {}
 
     if (!subscriptionId) {
       return NextResponse.json(

@@ -1,10 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db'
-import { requireApiAdmin, getCurrentUserFromRequest } from '@/lib/auth'
+import { requireApiAdmin } from '@/lib/auth'
 import { hashPassword, validatePassword, verifyPassword } from '@/lib/encryption'
 import { revokeAllUserTokens } from '@/lib/token-revocation'
 import { invalidateAdminSessions } from '@/lib/session-invalidation'
 import { rateLimit } from '@/lib/rate-limit'
+import { safeParseBody, validateRequest, updateUserProfileSchema } from '@/lib/validation'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
 
@@ -85,21 +86,71 @@ export async function PATCH(
     return authResult
   }
 
+  const rateLimitResult = await rateLimit(request, {
+    windowMs: 60 * 1000,
+    maxRequests: 30,
+    message: usersMessages.tooManyRequestsSlowDown || 'Too many requests. Please slow down.'
+  }, 'user-update')
+
+  if (rateLimitResult) {
+    return rateLimitResult
+  }
+
   try {
     const { id } = await params
-    const body = await request.json()
-    const { email, username, name, password, oldPassword, role } = body
+    const parsed = await safeParseBody(request)
+    if (!parsed.success) return parsed.response
+    const { email, username, name, password, oldPassword } = parsed.data ?? {}
+
+    const existing = await prisma.user.findUnique({
+      where: { id },
+      select: { email: true, username: true, name: true, password: true },
+    })
+
+    if (!existing) {
+      return NextResponse.json(
+        { error: usersMessages.userNotFound || 'User not found' },
+        { status: 404 }
+      )
+    }
 
     const updateData: any = {}
 
-    let roleChanged = false
-    
-    if (email !== undefined) {
+    // Only values that differ from the stored ones are validated, so an account whose
+    // stored email or username predates these rules can still be edited.
+    const changed: { email?: unknown; username?: unknown; name?: unknown } = {}
+
+    if (email !== undefined && email !== existing.email) {
+      changed.email = email
+    }
+
+    if (username !== undefined && (username || null) !== (existing.username || null)) {
+      // An empty username is stored as null, which is not unique-checked.
+      if (username) changed.username = username
+      else updateData.username = null
+    }
+
+    if (name !== undefined && (name || null) !== (existing.name || null)) {
+      if (name) changed.name = name
+      else updateData.name = null
+    }
+
+    const validation = validateRequest(updateUserProfileSchema, changed)
+    if (!validation.success) {
+      return NextResponse.json(
+        { error: validation.error, details: validation.details },
+        { status: 400 }
+      )
+    }
+    const profile = validation.data
+
+    if (profile.email !== undefined) {
       const existingUser = await prisma.user.findFirst({
         where: {
-          email,
+          email: profile.email,
           NOT: { id },
         },
+        select: { id: true },
       })
 
       if (existingUser) {
@@ -109,15 +160,16 @@ export async function PATCH(
         )
       }
 
-      updateData.email = email
+      updateData.email = profile.email
     }
 
-    if (username !== undefined) {
+    if (profile.username !== undefined) {
       const existingUsername = await prisma.user.findFirst({
         where: {
-          username,
+          username: profile.username,
           NOT: { id },
         },
+        select: { id: true },
       })
 
       if (existingUsername) {
@@ -127,57 +179,34 @@ export async function PATCH(
         )
       }
 
-      updateData.username = username || null
+      updateData.username = profile.username
     }
 
-    if (name !== undefined) {
-      updateData.name = name
-    }
-
-    if (role !== undefined) {
-      if (role !== 'ADMIN' && role !== 'USER') {
-        return NextResponse.json(
-          { error: usersMessages.invalidRoleAdminOrUser || 'Invalid role. Must be ADMIN or USER' },
-          { status: 400 }
-        )
-      }
-
-      const currentUserData = await prisma.user.findUnique({
-        where: { id },
-        select: { role: true },
-      })
-
-      if (currentUserData && currentUserData.role !== role) {
-        updateData.role = role
-        roleChanged = true
-      }
+    if (profile.name !== undefined) {
+      updateData.name = profile.name
     }
 
     let passwordChanged = false
 
-    const newPassword = typeof password === 'string' ? password.trim() : ''
+    const newPassword = typeof password === 'string' ? password : ''
     const oldPasswordStr = typeof oldPassword === 'string' ? oldPassword : ''
-    const passwordValidation = validatePassword(newPassword)
 
-    if (passwordValidation.isValid) {
-      const userWithPassword = await prisma.user.findUnique({
-        where: { id },
-        select: { password: true },
-      })
-
-      if (!userWithPassword) {
+    if (newPassword) {
+      const passwordValidation = validatePassword(newPassword)
+      if (!passwordValidation.isValid) {
         return NextResponse.json(
-          { error: usersMessages.userNotFound || 'User not found' },
-          { status: 404 }
+          { error: usersMessages.passwordDoesNotMeetRequirements || 'Password does not meet requirements', details: passwordValidation.errors },
+          { status: 400 }
         )
       }
 
-      // SECURITY: Verify old password before allowing password change
-      const isOldPasswordValid = await verifyPassword(oldPasswordStr, userWithPassword.password)
+      // SECURITY: Verify old password before allowing password change.
+      // Not 401: the client treats that as an expired session and logs out.
+      const isOldPasswordValid = await verifyPassword(oldPasswordStr, existing.password)
       if (!isOldPasswordValid) {
         return NextResponse.json(
           { error: usersMessages.currentPasswordIncorrect || 'Current password is incorrect' },
-          { status: 401 }
+          { status: 400 }
         )
       }
 
@@ -200,31 +229,11 @@ export async function PATCH(
     })
 
     // SECURITY: Handle session invalidation for sensitive changes
-    const currentUser = await getCurrentUserFromRequest(request)
     let securityMessage = ''
 
     if (passwordChanged) {
-      if (currentUser && currentUser.id === id) {
-        await revokeAllUserTokens(user.id)
-      } else {
-        await revokeAllUserTokens(user.id)
-      }
-
+      await revokeAllUserTokens(user.id)
       securityMessage = usersMessages.allSessionsInvalidatedUserMustLoginAgain || 'All sessions have been invalidated - user will need to log in again.'
-    }
-
-    if (roleChanged) {
-      if (currentUser && currentUser.id === id) {
-        await revokeAllUserTokens(user.id)
-        securityMessage = securityMessage
-          ? `${securityMessage} ${usersMessages.roleUpdatedLoginAgainToRefreshPermissions || 'Role updated - please log in again to refresh permissions.'}`
-          : (usersMessages.roleUpdatedLoginAgainToRefreshPermissions || 'Role updated - please log in again to refresh permissions.')
-      } else {
-        await revokeAllUserTokens(user.id)
-        securityMessage = securityMessage
-          ? `${securityMessage} ${usersMessages.roleChangedUserMustLoginAgain || 'Role changed - user will need to log in again.'}`
-          : (usersMessages.roleChangedUserMustLoginAgainToReflectPermissions || 'Role changed - user will need to log in again to reflect new permissions.')
-      }
     }
 
     return NextResponse.json({
@@ -255,6 +264,16 @@ export async function DELETE(
     return authResult
   }
 
+  const rateLimitResult = await rateLimit(request, {
+    windowMs: 60 * 1000,
+    maxRequests: 30,
+    message: usersMessages.tooManyRequestsSlowDown || 'Too many requests. Please slow down.'
+  }, 'user-delete')
+
+  if (rateLimitResult) {
+    return rateLimitResult
+  }
+
   try {
     const { id } = await params
     const currentUser = authResult
@@ -268,6 +287,7 @@ export async function DELETE(
 
     const user = await prisma.user.findUnique({
       where: { id },
+      select: { id: true },
     })
 
     if (!user) {
@@ -280,9 +300,16 @@ export async function DELETE(
     // Invalidate all sessions before deletion so active tokens are revoked immediately
     await invalidateAdminSessions(id)
 
-    await prisma.user.delete({
-      where: { id },
-    })
+    // Project.createdById is a required reference, so their projects move to the deleting admin.
+    await prisma.$transaction([
+      prisma.project.updateMany({
+        where: { createdById: id },
+        data: { createdById: currentUser.id },
+      }),
+      prisma.user.delete({
+        where: { id },
+      }),
+    ])
 
     return NextResponse.json({ success: true })
   } catch (error) {

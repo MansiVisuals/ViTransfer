@@ -9,6 +9,7 @@ import { logSecurityEvent } from '@/lib/video-access'
 import { getClientIpAddress } from '@/lib/utils'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
+import { safeParseBody } from '@/lib/validation'
 
 
 /**
@@ -50,7 +51,9 @@ export async function POST(request: NextRequest) {
     if (userOrResponse instanceof Response) return userOrResponse
     const user = userOrResponse
 
-    const body = await request.json()
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data
     const rawUserCode = body?.userCode
 
     // Normalize user code (uppercase, trim) - coerce to string safely

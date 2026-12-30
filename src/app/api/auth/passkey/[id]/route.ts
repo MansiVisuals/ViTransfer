@@ -4,6 +4,7 @@ import { deletePasskey, updatePasskeyName } from '@/lib/passkey'
 import { invalidateAdminSessions, clearPasskeyChallenges } from '@/lib/session-invalidation'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
+import { safeParseBody } from '@/lib/validation'
 
 export const runtime = 'nodejs'
 
@@ -28,12 +29,9 @@ export async function DELETE(
       return NextResponse.json({ error: authMessages.credentialIdRequired || 'Credential ID required' }, { status: 400 })
     }
 
-    const { searchParams } = new URL(request.url)
-    const targetUserId = searchParams.get('userId') || user.id
+    const result = await deletePasskey(user.id, credentialId)
 
-    const result = await deletePasskey(targetUserId, credentialId, true) // true = adminOverride
-
-    if (!result.success) {
+    if (!result.success || !result.ownerUserId) {
       return NextResponse.json(
         { error: result.error || authMessages.failedToDeletePasskeyApi || 'Failed to delete passkey' },
         { status: 400 }
@@ -43,8 +41,8 @@ export async function DELETE(
     // Security: Invalidate all sessions when a passkey is deleted
     // This ensures if a passkey was compromised and is being removed,
     // any sessions authenticated with it are terminated
-    await invalidateAdminSessions(targetUserId)
-    await clearPasskeyChallenges(targetUserId)
+    await invalidateAdminSessions(result.ownerUserId)
+    await clearPasskeyChallenges(result.ownerUserId)
 
     return NextResponse.json({ success: true })
   } catch (error) {
@@ -72,8 +70,10 @@ export async function PATCH(
       return NextResponse.json({ error: authMessages.credentialIdRequired || 'Credential ID required' }, { status: 400 })
     }
 
-    const body = await request.json()
-    const { name } = body
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data
+    const { name } = body ?? {}
 
     if (!name || typeof name !== 'string' || name.trim().length === 0) {
       return NextResponse.json(

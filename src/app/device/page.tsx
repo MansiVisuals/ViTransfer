@@ -7,14 +7,14 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { PasswordInput } from '@/components/ui/password-input'
-import { Monitor, Fingerprint, LogIn, CheckCircle2, XCircle } from 'lucide-react'
+import { Monitor, Fingerprint, LogIn, CheckCircle2 } from 'lucide-react'
 import { startAuthentication } from '@simplewebauthn/browser'
 import type { PublicKeyCredentialRequestOptionsJSON } from '@simplewebauthn/browser'
 import { getAccessToken, setTokens } from '@/lib/token-store'
 import BrandLogo from '@/components/BrandLogo'
 import { useTranslations } from 'next-intl'
 
-type FlowStep = 'authenticate' | 'authorize' | 'success' | 'error'
+type FlowStep = 'authenticate' | 'authorize' | 'success'
 
 function DeviceAuthForm() {
   const t = useTranslations('device')
@@ -345,31 +345,6 @@ function DeviceAuthForm() {
                       {t('authCompleteDescription')}
                     </p>
                   </div>
-                </div>
-              </CardContent>
-            </Card>
-          )}
-
-          {/* Error State */}
-          {step === 'error' && (
-            <Card>
-              <CardContent className="pt-6">
-                <div className="text-center space-y-4">
-                  <div className="inline-flex items-center justify-center w-16 h-16 bg-destructive/10 rounded-full">
-                    <XCircle className="w-8 h-8 text-destructive" />
-                  </div>
-                  <div>
-                    <h2 className="text-xl font-semibold text-foreground">{t('authFailed')}</h2>
-                    <p className="text-sm text-muted-foreground mt-2">
-                      {error || t('authFailedDescription')}
-                    </p>
-                  </div>
-                  <Button
-                    variant="outline"
-                    onClick={() => { setStep('authenticate'); setError(''); }}
-                  >
-                    {t('tryAgain')}
-                  </Button>
                 </div>
               </CardContent>
             </Card>

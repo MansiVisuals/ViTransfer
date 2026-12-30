@@ -9,10 +9,12 @@ const DEFAULT_INACTIVITY_MS = 15 * 60 * 1000
 
 interface Props {
   inactivityTimeoutMs?: number
+  // When the session token stops being accepted; activity does not move it.
+  expiresAtMs?: number
   onTimeout: () => void
 }
 
-export default function PortalSessionMonitor({ inactivityTimeoutMs, onTimeout }: Props) {
+export default function PortalSessionMonitor({ inactivityTimeoutMs, expiresAtMs, onTimeout }: Props) {
   const t = useTranslations('session')
   const [showWarning, setShowWarning] = useState(false)
   const [timeRemaining, setTimeRemaining] = useState(0)
@@ -44,7 +46,8 @@ export default function PortalSessionMonitor({ inactivityTimeoutMs, onTimeout }:
     const timer = setInterval(() => {
       const sinceActivity = Date.now() - lastActivityRef.current
       const untilLogout = timeoutMs - sinceActivity
-      if (untilLogout <= 0) {
+      const expired = expiresAtMs !== undefined && Date.now() >= expiresAtMs
+      if (untilLogout <= 0 || expired) {
         handleTimeout()
       } else if (untilLogout <= WARNING_WINDOW_MS) {
         setShowWarning(true)
@@ -58,7 +61,7 @@ export default function PortalSessionMonitor({ inactivityTimeoutMs, onTimeout }:
       events.forEach((e) => document.removeEventListener(e, onActivity, { capture: true } as any))
       clearInterval(timer)
     }
-  }, [inactivityTimeoutMs, handleTimeout])
+  }, [inactivityTimeoutMs, expiresAtMs, handleTimeout])
 
   if (!showWarning) return null
 

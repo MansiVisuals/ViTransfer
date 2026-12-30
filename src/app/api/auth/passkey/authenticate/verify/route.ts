@@ -3,12 +3,11 @@ import { verifyPasskeyAuthentication } from '@/lib/passkey'
 import { checkRateLimit, incrementRateLimit, clearRateLimit } from '@/lib/rate-limit'
 import { getClientIpAddress } from '@/lib/utils'
 import type { AuthenticationResponseJSON } from '@simplewebauthn/browser'
-import { issueAdminTokens } from '@/lib/auth'
+import { issueAdminTokens, hashUserAgent } from '@/lib/auth'
 import { enqueueExternalNotification } from '@/lib/external-notifications/enqueueExternalNotification'
-import { getAppUrl } from '@/lib/url'
+import { getLoginLinkForRequest } from '@/lib/login-link'
 import { safeParseBody } from '@/lib/validation'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
-import crypto from 'crypto'
 import { logError } from '@/lib/logging'
 
 export const runtime = 'nodejs'
@@ -25,11 +24,15 @@ export async function POST(request: NextRequest) {
   try {
     const parsed = await safeParseBody(request)
     if (!parsed.success) return parsed.response
-    const body = parsed.data
+    const body = parsed.data ?? {}
     const response = body.response as AuthenticationResponseJSON
-    const sessionId = body.sessionId as string | undefined
+    const sessionId: unknown = body.sessionId
 
-    if (!response || !response.id) {
+    // sessionId names the Redis key of the challenge issued by the options endpoint.
+    if (
+      !response || typeof response.id !== 'string' || !response.id ||
+      typeof sessionId !== 'string' || !sessionId.startsWith('usernameless:') || sessionId.length > 128
+    ) {
       return NextResponse.json(
         { success: false, error: authMessages.invalidAuthenticationResponse || 'Invalid authentication response' },
         { status: 400 }
@@ -37,7 +40,9 @@ export async function POST(request: NextRequest) {
     }
 
     // Rate limit tied to IP for usernameless auth
-    const rateLimitKey = getClientIpAddress(request)
+    // Without a client address the lockout is per browser, not one bucket for everyone
+    const clientIp = getClientIpAddress(request)
+    const rateLimitKey = clientIp === 'unknown' ? undefined : clientIp
     const rateLimitCheck = await checkRateLimit(request, 'login', rateLimitKey)
     if (rateLimitCheck.limited) {
       return NextResponse.json(
@@ -79,22 +84,7 @@ export async function POST(request: NextRequest) {
           eventType: 'ADMIN_ACCESS',
           title: authMessages.failedLoginAttemptTitle || 'Failed Login Attempt',
           body: await (async () => {
-            const baseUrl = await getAppUrl(request).catch(() => '')
-            const fallbackLink = baseUrl ? `${baseUrl}/login` : null
-            const referer = request.headers.get('referer') || ''
-            const link = (() => {
-              if (!baseUrl || !referer) return fallbackLink
-              try {
-                const ref = new URL(referer)
-                if (ref.origin !== baseUrl) return fallbackLink
-                if (ref.pathname !== '/login') return fallbackLink
-                const returnUrl = ref.searchParams.get('returnUrl')
-                if (!returnUrl) return fallbackLink
-                return `${baseUrl}/login?returnUrl=${encodeURIComponent(returnUrl)}`
-              } catch {
-                return fallbackLink
-              }
-            })()
+            const link = await getLoginLinkForRequest(request)
 
             return [authMessages.someoneTriedToLogInViaPasskey || 'Someone tried to log in via passkey', link ? `Link: ${link}` : null].filter(Boolean).join('\n')
           })(),
@@ -116,8 +106,7 @@ export async function POST(request: NextRequest) {
     // SUCCESSFUL LOGIN: Clear rate limit
     await clearRateLimit(request, 'login', rateLimitKey)
 
-    const fingerprint = crypto.createHash('sha256').update(request.headers.get('user-agent') || 'unknown').digest('base64url')
-    const tokens = await issueAdminTokens(result.user, fingerprint)
+    const tokens = await issueAdminTokens(result.user, hashUserAgent(request))
 
     void enqueueExternalNotification({
       eventType: 'ADMIN_ACCESS',

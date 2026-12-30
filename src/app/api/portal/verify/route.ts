@@ -1,22 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { rateLimit } from '@/lib/rate-limit'
+import { rateLimitByIp } from '@/lib/rate-limit'
 import { getClientIpAddress } from '@/lib/utils'
 import { consumePortalLinkToken, hashIpUa } from '@/lib/portal-link'
 import { signPortalSession } from '@/lib/portal-token'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logSecurityEvent } from '@/lib/video-access'
 import { logError } from '@/lib/logging'
+import { escapeHtml } from '@/lib/email'
 
 export const runtime = 'nodejs'
-
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;')
-}
 
 function renderErrorPage(heading: string, message: string, retryHref: string, retryLabel: string): string {
   return `<!DOCTYPE html>
@@ -66,7 +58,7 @@ export async function GET(request: NextRequest) {
 
     const ipAddress = getClientIpAddress(request)
 
-    const limit = await rateLimit(request, {
+    const limit = await rateLimitByIp(request, {
       windowMs: 15 * 60 * 1000,
       maxRequests: 20,
       message: portalMessages.tooManyRequests || 'Too many requests. Please try again later.',

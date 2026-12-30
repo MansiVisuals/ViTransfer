@@ -1,14 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { verifyCredentials, issueAdminTokens } from '@/lib/auth'
-import { checkRateLimit, incrementRateLimit, clearRateLimit } from '@/lib/rate-limit'
+import { verifyCredentials, issueAdminTokens, hashUserAgent } from '@/lib/auth'
+import { checkRateLimit, incrementRateLimit, clearRateLimit, rateLimitByIp } from '@/lib/rate-limit'
 import { validateRequest, loginSchema, safeParseBody } from '@/lib/validation'
 import { logSecurityEvent } from '@/lib/video-access'
 import { getClientIpAddress } from '@/lib/utils'
 import { enqueueExternalNotification } from '@/lib/external-notifications/enqueueExternalNotification'
-import { getAppUrl } from '@/lib/url'
+import { getLoginLinkForRequest } from '@/lib/login-link'
 import { prisma } from '@/lib/db'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
-import crypto from 'crypto'
+import { logError } from '@/lib/logging'
 export const runtime = 'nodejs'
 
 
@@ -39,10 +39,20 @@ export async function POST(request: NextRequest) {
     
     const { email, password } = validation.data
 
+    // Per-IP ceiling: the per-account lockout below does not bound attempts spread across accounts.
+    const ipRateLimit = await rateLimitByIp(request, {
+      windowMs: 60 * 1000,
+      maxRequests: 30,
+      message: authMessages.tooManyRequestsTryAgainLater || 'Too many requests. Please try again later.',
+    }, 'login-ip')
+    if (ipRateLimit) return ipRateLimit
+
     // Check rate limit TIED TO THE USERNAME/EMAIL being attempted
     // This prevents brute-force attacks via browser rotation
     const rateLimitCheck = await checkRateLimit(request, 'login', email)
-    if (rateLimitCheck.limited) {
+    // Counted before the password is checked, so parallel requests cannot share one attempt.
+    const attempt = rateLimitCheck.limited ? null : await incrementRateLimit(request, 'login', email)
+    if (!attempt || attempt.exceeded) {
       const ipAddress = getClientIpAddress(request)
 
       await logSecurityEvent({
@@ -74,9 +84,7 @@ export async function POST(request: NextRequest) {
     const user = await verifyCredentials(email, password)
 
     if (!user) {
-      // FAILED LOGIN: Increment rate limit counter FOR THIS SPECIFIC USERNAME/EMAIL
-      // This prevents attackers from bypassing via browser rotation
-      const { lockedOut } = await incrementRateLimit(request, 'login', email)
+      const { lockedOut } = attempt
 
       const ipAddress = getClientIpAddress(request)
       await logSecurityEvent({
@@ -111,22 +119,7 @@ export async function POST(request: NextRequest) {
           eventType: 'ADMIN_ACCESS',
           title: authMessages.failedLoginAttemptTitle || 'Failed Login Attempt',
           body: await (async () => {
-            const baseUrl = await getAppUrl(request).catch(() => '')
-            const fallbackLink = baseUrl ? `${baseUrl}/login` : null
-            const referer = request.headers.get('referer') || ''
-            const link = (() => {
-              if (!baseUrl || !referer) return fallbackLink
-              try {
-                const ref = new URL(referer)
-                if (ref.origin !== baseUrl) return fallbackLink
-                if (ref.pathname !== '/login') return fallbackLink
-                const returnUrl = ref.searchParams.get('returnUrl')
-                if (!returnUrl) return fallbackLink
-                return `${baseUrl}/login?returnUrl=${encodeURIComponent(returnUrl)}`
-              } catch {
-                return fallbackLink
-              }
-            })()
+            const link = await getLoginLinkForRequest(request)
 
             return [
               authMessages.someoneTriedToLogInWithEmailViaPassword?.replace('{email}', email)
@@ -152,6 +145,9 @@ export async function POST(request: NextRequest) {
         { status: 401 }
       )
     }
+
+    // The password was correct: the attempt counted above is cleared, also when a passkey is required.
+    await clearRateLimit(request, 'login', email)
 
     // SECURITY ENHANCEMENT: Check if user has passkeys configured
     // If passkeys are registered, require their use instead of password
@@ -184,11 +180,7 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    // SUCCESSFUL LOGIN: Clear rate limit counter for this username/email
-    await clearRateLimit(request, 'login', email)
-
-    const fingerprint = fingerprintHash(request.headers.get('user-agent') || 'unknown')
-    const tokens = await issueAdminTokens(user, fingerprint)
+    const tokens = await issueAdminTokens(user, hashUserAgent(request))
 
     const ipAddress = getClientIpAddress(request)
     await logSecurityEvent({
@@ -233,16 +225,10 @@ export async function POST(request: NextRequest) {
       },
     })
   } catch (error) {
+    logError('[AUTH] Login error:', error)
     return NextResponse.json(
       { error: authMessages.errorOccurredDuringLogin || 'An error occurred during login' },
       { status: 500 }
     )
   }
-}
-
-/**
- * Store token fingerprint in Redis for theft detection
- */
-function fingerprintHash(userAgent: string): string {
-  return crypto.createHash('sha256').update(userAgent).digest('base64url')
 }

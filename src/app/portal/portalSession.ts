@@ -52,8 +52,16 @@ export function savePortalSession(token: string | null): void {
   }
 }
 
-export function getPortalSessionExpSeconds(token: string): number | null {
+// lifetimeMs is the session length the server issued (exp - iat);
+// expiresAtMs is when the token stops being accepted.
+export function getPortalSessionTiming(
+  token: string
+): { lifetimeMs: number | null; expiresAtMs: number } | null {
   const payload = decodeJwtPayload(token)
   if (!payload || typeof payload.exp !== 'number') return null
-  return payload.exp
+  const lifetimeSeconds = typeof payload.iat === 'number' ? payload.exp - payload.iat : 0
+  return {
+    lifetimeMs: lifetimeSeconds > 0 ? lifetimeSeconds * 1000 : null,
+    expiresAtMs: payload.exp * 1000,
+  }
 }

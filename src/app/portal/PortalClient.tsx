@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslations } from 'next-intl'
 import { useSearchParams } from 'next/navigation'
 import { LogOut } from 'lucide-react'
@@ -14,7 +14,7 @@ import PortalSessionMonitor from './PortalSessionMonitor'
 import {
   loadPortalSession,
   savePortalSession,
-  getPortalSessionExpSeconds,
+  getPortalSessionTiming,
 } from './portalSession'
 
 type View = 'loading' | 'login' | 'check-email' | 'dashboard'
@@ -29,7 +29,7 @@ export default function PortalClient() {
   const [loggingOut, setLoggingOut] = useState(false)
   const noticeShownRef = useRef(false)
 
-  // Initial load: hydrate token from sessionStorage; honor ?expired=1
+  // Initial load: hydrate token from localStorage; honor ?expired=1
   useEffect(() => {
     if (searchParams?.get('expired') === '1' && !noticeShownRef.current) {
       noticeShownRef.current = true
@@ -55,14 +55,18 @@ export default function PortalClient() {
     setLoggingOut(true)
     const current = token
     try {
-      if (current) {
-        await fetch('/api/portal/logout', {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${current}` },
-        })
+      // One retry when the server could not record the logout (503) or was unreachable.
+      for (let attempt = 0; current && attempt < 2; attempt++) {
+        try {
+          const response = await fetch('/api/portal/logout', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${current}` },
+          })
+          if (response.status !== 503) break
+        } catch {
+          // retried
+        }
       }
-    } catch {
-      // ignore — local cleanup happens regardless
     } finally {
       savePortalSession(null)
       setToken(null)
@@ -83,16 +87,9 @@ export default function PortalClient() {
     setView('check-email')
   }, [])
 
-  // Inactivity TTL: derive from JWT exp (= server-side client session TTL).
-  // Recomputed via effect when token changes so Date.now() doesn't run during render.
-  const [inactivityMs, setInactivityMs] = useState<number | undefined>(undefined)
-  useEffect(() => {
-    if (!token) { setInactivityMs(undefined); return }
-    const exp = getPortalSessionExpSeconds(token)
-    if (!exp) { setInactivityMs(undefined); return }
-    const remainingMs = exp * 1000 - Date.now()
-    setInactivityMs(remainingMs > 0 ? remainingMs : undefined)
-  }, [token])
+  // The inactivity window is the session length in the token (= server-side client
+  // session TTL). The token is not renewed, so its expiry ends the session regardless of activity.
+  const sessionTiming = useMemo(() => (token ? getPortalSessionTiming(token) : null), [token])
 
   return (
     <div className="flex-1 min-h-0 bg-background">
@@ -148,7 +145,8 @@ export default function PortalClient() {
 
       {view === 'dashboard' && token && (
         <PortalSessionMonitor
-          inactivityTimeoutMs={inactivityMs}
+          inactivityTimeoutMs={sessionTiming?.lifetimeMs ?? undefined}
+          expiresAtMs={sessionTiming?.expiresAtMs}
           onTimeout={handleSessionTimeout}
         />
       )}

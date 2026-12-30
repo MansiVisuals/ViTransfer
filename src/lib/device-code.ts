@@ -12,7 +12,7 @@
  */
 
 import crypto from 'crypto'
-import { getRedis } from './redis'
+import { getRedis, consumeTokenAtomically } from './redis'
 
 const DEVICE_CODE_TTL = 600 // 10 minutes
 const MIN_POLL_INTERVAL = 5 // seconds
@@ -21,7 +21,7 @@ interface DeviceCodeData {
   deviceCode: string
   userCode: string
   clientId: string
-  status: 'pending' | 'authorized' | 'denied' | 'expired' | 'consumed'
+  status: 'pending' | 'authorized' | 'expired'
   userId?: string
   createdAt: number
   expiresAt: number
@@ -169,7 +169,10 @@ export async function consumeDeviceCode(
     return null
   }
 
-  await redis.del(`device_code:dc:${deviceCode}`)
+  // Single use: of two polls that read the authorized code, one gets the tokens
+  if (!(await consumeTokenAtomically(redis, `device_code:dc:${deviceCode}`, raw))) {
+    return null
+  }
   await redis.del(`device_code:poll:${deviceCode}`)
 
   return { userId: data.userId }

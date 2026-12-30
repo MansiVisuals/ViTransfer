@@ -3,8 +3,9 @@ import { prisma } from '@/lib/db'
 import { requireApiAdmin } from '@/lib/auth'
 import { hashPassword, validatePassword } from '@/lib/encryption'
 import { rateLimit } from '@/lib/rate-limit'
-import { validateRequest, createUserSchema } from '@/lib/validation'
+import { validateRequest, createUserSchema, safeParseBody } from '@/lib/validation'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
+import { logError } from '@/lib/logging'
 export const runtime = 'nodejs'
 
 
@@ -53,6 +54,7 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json({ users })
   } catch (error) {
+    logError('Error listing users:', error)
     return NextResponse.json(
       { error: usersMessages.unableToProcessRequest || 'Unable to process request' },
       { status: 500 }
@@ -83,7 +85,9 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const body = await request.json()
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data
 
     // Validate input with Zod schema
     const validation = validateRequest(createUserSchema, body)
@@ -156,6 +160,7 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({ user }, { status: 201 })
   } catch (error) {
+    logError('Error creating user:', error)
     return NextResponse.json(
       { error: usersMessages.operationFailed || 'Operation failed' },
       { status: 500 }

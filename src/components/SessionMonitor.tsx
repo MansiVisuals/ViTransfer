@@ -3,10 +3,24 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { useRouter } from 'next/navigation'
 import { useTranslations } from 'next-intl'
-import { getAccessToken, getRefreshToken, clearTokens, subscribe } from '@/lib/token-store'
+import { getAccessToken, clearTokens, subscribe } from '@/lib/token-store'
+import { requestLogout } from '@/lib/api-client'
 
 const DEFAULT_INACTIVITY_TIMEOUT_MS = 15 * 60 * 1000 // 15 minutes
 const CHECK_INTERVAL = 30 * 1000 // 30 seconds
+
+// Activity is shared between tabs: they use one session, so an idle tab must not
+// end it while another tab is in use.
+const ACTIVITY_STORAGE_KEY = 'vitransfer_last_activity'
+const ACTIVITY_WRITE_INTERVAL_MS = 5 * 1000
+
+function readSharedActivity(): number {
+  try {
+    return Number(localStorage.getItem(ACTIVITY_STORAGE_KEY)) || 0
+  } catch {
+    return 0
+  }
+}
 
 export default function SessionMonitor() {
   const router = useRouter()
@@ -14,6 +28,7 @@ export default function SessionMonitor() {
   const [showWarning, setShowWarning] = useState(false)
   const [timeRemaining, setTimeRemaining] = useState(0)
   const lastActivityRef = useRef<number>(0)
+  const lastSharedWriteRef = useRef<number>(0)
   const inactivityTimeoutRef = useRef<number>(DEFAULT_INACTIVITY_TIMEOUT_MS)
 
   useEffect(() => {
@@ -66,30 +81,25 @@ export default function SessionMonitor() {
   }, [])
 
   const handleLogout = useCallback(async () => {
-    const accessToken = getAccessToken()
-    const refreshToken = getRefreshToken()
-    try {
-      await fetch('/api/auth/logout', {
-        method: 'POST',
-        headers: {
-          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
-          ...(refreshToken ? { 'X-Refresh-Token': `Bearer ${refreshToken}` } : {}),
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ refreshToken }),
-      })
-    } catch (error) {
-      // ignore
-    } finally {
-      clearTokens()
-      router.push('/login?sessionExpired=true')
-    }
+    await requestLogout()
+    clearTokens()
+    router.push('/login?sessionExpired=true')
   }, [router])
 
   useEffect(() => {
     const onActivity = () => {
-      lastActivityRef.current = Date.now()
+      const now = Date.now()
+      lastActivityRef.current = now
       setShowWarning(false)
+
+      if (now - lastSharedWriteRef.current > ACTIVITY_WRITE_INTERVAL_MS) {
+        lastSharedWriteRef.current = now
+        try {
+          localStorage.setItem(ACTIVITY_STORAGE_KEY, String(now))
+        } catch {
+          // Storage unavailable: this tab falls back to its own activity
+        }
+      }
     }
 
     const activityEvents = ['mousedown', 'mousemove', 'keypress', 'scroll', 'touchstart', 'click']
@@ -98,7 +108,7 @@ export default function SessionMonitor() {
     })
 
     const inactivityTimer = setInterval(() => {
-      const timeSinceActivity = Date.now() - lastActivityRef.current
+      const timeSinceActivity = Date.now() - Math.max(lastActivityRef.current, readSharedActivity())
       const timeUntilLogout = inactivityTimeoutRef.current - timeSinceActivity
 
       if (timeUntilLogout <= 0) {

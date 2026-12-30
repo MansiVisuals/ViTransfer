@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db'
 import { requireApiAdmin } from '@/lib/auth'
 import { rateLimit } from '@/lib/rate-limit'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
+import { logError } from '@/lib/logging'
 import crypto from 'crypto'
 export const runtime = 'nodejs'
 
@@ -12,7 +13,7 @@ export async function GET(request: NextRequest) {
   const calendarMessages = messages?.calendar || {}
 
   const authResult = await requireApiAdmin(request)
-  if (authResult instanceof Response) return NextResponse.json({ error: calendarMessages.notFound || 'Not found' }, { status: 404 })
+  if (authResult instanceof Response) return authResult
 
   const rateLimitResult = await rateLimit(request, {
     windowMs: 60 * 1000,
@@ -44,7 +45,8 @@ export async function GET(request: NextRequest) {
     const feedUrl = `${domain}/api/calendar/feed?token=${calendarToken.token}`
 
     return NextResponse.json({ token: calendarToken.token, feedUrl })
-  } catch {
+  } catch (error) {
+    logError('[CALENDAR] Failed to load feed token:', error)
     return NextResponse.json({ error: calendarMessages.operationFailed || 'Operation failed' }, { status: 500 })
   }
 }
@@ -55,7 +57,7 @@ export async function DELETE(request: NextRequest) {
   const calendarMessages = messages?.calendar || {}
 
   const authResult = await requireApiAdmin(request)
-  if (authResult instanceof Response) return NextResponse.json({ error: calendarMessages.notFound || 'Not found' }, { status: 404 })
+  if (authResult instanceof Response) return authResult
 
   const rateLimitResult = await rateLimit(request, {
     windowMs: 60 * 1000,
@@ -85,7 +87,8 @@ export async function DELETE(request: NextRequest) {
     const feedUrl = `${domain}/api/calendar/feed?token=${newToken.token}`
 
     return NextResponse.json({ token: newToken.token, feedUrl })
-  } catch {
+  } catch (error) {
+    logError('[CALENDAR] Failed to regenerate feed token:', error)
     return NextResponse.json({ error: calendarMessages.operationFailed || 'Operation failed' }, { status: 500 })
   }
 }

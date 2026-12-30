@@ -8,22 +8,15 @@ const listeners = new Set<TokenChangeListener>()
 // sessionStorage would be cleared when iOS closes the PWA
 const STORAGE_KEY = 'vitransfer_refresh_token'
 
-function syncRefreshFromStorage(): string | null {
-  if (typeof window === 'undefined') return null
-  if (cachedRefreshToken) return cachedRefreshToken
-  const stored = window.localStorage.getItem(STORAGE_KEY)
-  if (stored) {
-    cachedRefreshToken = stored
-  }
-  return cachedRefreshToken
-}
-
 export function getAccessToken(): string | null {
   return inMemoryAccessToken
 }
 
 export function getRefreshToken(): string | null {
-  return cachedRefreshToken || syncRefreshFromStorage()
+  if (typeof window === 'undefined') return cachedRefreshToken
+  // Storage wins over the in-memory copy: another tab may have rotated the token.
+  cachedRefreshToken = window.localStorage.getItem(STORAGE_KEY)
+  return cachedRefreshToken
 }
 
 export function setTokens(tokens: { accessToken: string; refreshToken: string }) {

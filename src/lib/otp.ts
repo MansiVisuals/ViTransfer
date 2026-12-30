@@ -5,25 +5,11 @@ import { getRedis } from './redis'
 import { loadLocaleMessages } from '@/i18n/locale'
 import { getEmailTemplate, replacePlaceholders } from './email-template-system'
 import { logError } from './logging'
+import { getMaxAuthAttempts } from './settings'
 
 const OTP_LENGTH = 6
 const OTP_EXPIRY_MINUTES = 10
 const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000 // 15 minutes
-
-// NOTE: OTP_MAX_ATTEMPTS and MAX_OTP_REQUESTS now use global SecuritySettings.passwordAttempts
-// This ensures consistent lockout behavior across password and OTP authentication
-
-/**
- * Get max password attempts from security settings
- * Uses global SecuritySettings.passwordAttempts for consistent lockout behavior
- */
-async function getMaxPasswordAttempts(): Promise<number> {
-  const securitySettings = await prisma.securitySettings.findUnique({
-    where: { id: 'default' },
-    select: { passwordAttempts: true },
-  })
-  return securitySettings?.passwordAttempts || 5 // Default to 5 if not set
-}
 
 /**
  * Hash email for Redis key (no PII exposure in keys)
@@ -34,6 +20,11 @@ function hashEmail(email: string): string {
     .update(email.toLowerCase().trim())
     .digest('hex')
     .slice(0, 16)
+}
+
+// Wrong guesses per stored code, kept outside the code's JSON so each attempt is one INCR.
+function otpAttemptsKey(projectId: string, emailHash: string): string {
+  return `otp:attempts:${projectId}:${emailHash}`
 }
 
 /**
@@ -68,11 +59,41 @@ export async function verifyRecipientEmail(
   return !!recipient
 }
 
+// Fixed-window counter for code requests, taken in one step so concurrent requests
+// cannot share a slot. ARGV: now, windowMs, maxRequests, ttl. Returns [limited, retryAfter].
+const OTP_REQUEST_SLOT_SCRIPT = `
+local now = tonumber(ARGV[1])
+local windowMs = tonumber(ARGV[2])
+local maxRequests = tonumber(ARGV[3])
+local ttl = tonumber(ARGV[4])
+
+local data = redis.call('GET', KEYS[1])
+local entry = nil
+if data then
+  local ok, decoded = pcall(cjson.decode, data)
+  if ok and type(decoded) == 'table' then entry = decoded end
+end
+
+if entry and type(entry.firstAttempt) == 'number' and now - entry.firstAttempt <= windowMs then
+  local count = tonumber(entry.count) or 0
+  if count >= maxRequests then
+    return {1, math.ceil((entry.firstAttempt + windowMs - now) / 1000)}
+  end
+  redis.call('SETEX', KEYS[1], ttl, cjson.encode({count = count + 1, firstAttempt = entry.firstAttempt}))
+  return {0, 0}
+end
+
+redis.call('SETEX', KEYS[1], ttl, cjson.encode({count = 1, firstAttempt = now}))
+return {0, 0}
+`
+
 /**
- * Check rate limit for OTP requests
- * Uses global SecuritySettings.passwordAttempts for max attempts
+ * Count one OTP request for this email and project and report whether it is over the limit.
+ * Called for every request, whether or not the email is a recipient, so the limit
+ * cannot be used to tell the two apart.
+ * Uses global SecuritySettings.passwordAttempts for max requests
  */
-export async function checkOTPRateLimit(
+export async function consumeOTPRequestSlot(
   email: string,
   projectId: string
 ): Promise<{ limited: boolean; retryAfter?: number }> {
@@ -80,83 +101,19 @@ export async function checkOTPRateLimit(
   const emailHash = hashEmail(email)
   const rateLimitKey = `otp:ratelimit:${projectId}:${emailHash}`
 
-  // Get max attempts from security settings
-  const maxOtpRequests = await getMaxPasswordAttempts()
+  const maxOtpRequests = await getMaxAuthAttempts()
 
-  const data = await redis.get(rateLimitKey)
-  const now = Date.now()
-
-  if (data) {
-    let parsed
-    try {
-      parsed = JSON.parse(data)
-    } catch (error) {
-      logError('Failed to parse OTP rate limit data:', error)
-      await redis.del(rateLimitKey)
-      return { limited: false }
-    }
-    const { count, firstAttempt } = parsed
-
-    // Check if window has expired
-    if (now - firstAttempt > RATE_LIMIT_WINDOW_MS) {
-      // Window expired, reset
-      await redis.del(rateLimitKey)
-      return { limited: false }
-    }
-
-    // Check if limit exceeded
-    if (count >= maxOtpRequests) {
-      const retryAfter = Math.ceil(
-        (firstAttempt + RATE_LIMIT_WINDOW_MS - now) / 1000
-      )
-      return { limited: true, retryAfter }
-    }
-  }
-
-  return { limited: false }
-}
-
-/**
- * Increment OTP request rate limit counter
- */
-async function incrementOTPRateLimit(
-  email: string,
-  projectId: string
-): Promise<void> {
-  const redis = getRedis()
-  const emailHash = hashEmail(email)
-  const rateLimitKey = `otp:ratelimit:${projectId}:${emailHash}`
-
-  const data = await redis.get(rateLimitKey)
-  const now = Date.now()
-
-  let count = 1
-  let firstAttempt = now
-
-  if (data) {
-    try {
-      const parsed = JSON.parse(data)
-      // Reset if window expired
-      if (now - parsed.firstAttempt > RATE_LIMIT_WINDOW_MS) {
-        count = 1
-        firstAttempt = now
-      } else {
-        count = parsed.count + 1
-        firstAttempt = parsed.firstAttempt
-      }
-    } catch (error) {
-      logError('Failed to parse OTP rate limit data:', error)
-      await redis.del(rateLimitKey)
-      // Continue with default values
-    }
-  }
-
-  const ttlSeconds = Math.ceil(RATE_LIMIT_WINDOW_MS / 1000)
-  await redis.setex(
+  const [limited, retryAfter] = (await redis.eval(
+    OTP_REQUEST_SLOT_SCRIPT,
+    1,
     rateLimitKey,
-    ttlSeconds,
-    JSON.stringify({ count, firstAttempt })
-  )
+    String(Date.now()),
+    String(RATE_LIMIT_WINDOW_MS),
+    String(maxOtpRequests),
+    String(Math.ceil(RATE_LIMIT_WINDOW_MS / 1000)),
+  )) as [number, number]
+
+  return limited === 1 ? { limited: true, retryAfter } : { limited: false }
 }
 
 /**
@@ -180,9 +137,7 @@ export async function storeOTP(
 
   const ttlSeconds = OTP_EXPIRY_MINUTES * 60
   await redis.setex(otpKey, ttlSeconds, JSON.stringify(otpData))
-
-  // Increment rate limit counter
-  await incrementOTPRateLimit(email, projectId)
+  await redis.del(otpAttemptsKey(projectId, emailHash))
 }
 
 /**
@@ -274,7 +229,7 @@ export async function verifyOTP(
   const otpKey = `otp:${projectId}:${emailHash}`
 
   // Get max attempts from security settings
-  const maxAttempts = await getMaxPasswordAttempts()
+  const maxAttempts = await getMaxAuthAttempts()
   const data = await redis.get(otpKey)
 
   if (!data) {
@@ -303,9 +258,17 @@ export async function verifyOTP(
     }
   }
 
-  // Check if too many attempts
-  if (otpData.attempts >= maxAttempts) {
-    await redis.del(otpKey)
+  // Each attempt is counted before the code is compared, so concurrent guesses
+  // cannot all be checked against one remaining attempt.
+  const attemptsKey = otpAttemptsKey(projectId, emailHash)
+  const counted = await redis.incr(attemptsKey)
+  if (counted === 1) {
+    await redis.expire(attemptsKey, OTP_EXPIRY_MINUTES * 60)
+  }
+  const attempt = (Number(otpData.attempts) || 0) + counted
+
+  if (attempt > maxAttempts) {
+    await redis.del(otpKey, attemptsKey)
     return {
       success: false,
       error: 'Too many incorrect attempts. Please request a new code.',
@@ -315,29 +278,25 @@ export async function verifyOTP(
   const isValid = constantTimeCompare(code.trim(), otpData.code)
 
   if (!isValid) {
-    otpData.attempts += 1
-    const attemptsLeft = maxAttempts - otpData.attempts
+    const attemptsLeft = maxAttempts - attempt
 
     if (attemptsLeft > 0) {
-      const ttl = await redis.ttl(otpKey)
-      await redis.setex(otpKey, ttl > 0 ? ttl : 60, JSON.stringify(otpData))
-
       return {
         success: false,
         error: 'Incorrect code',
         attemptsLeft,
       }
-    } else {
-      await redis.del(otpKey)
-      return {
-        success: false,
-        error: 'Too many incorrect attempts. Please request a new code.',
-      }
+    }
+
+    await redis.del(otpKey, attemptsKey)
+    return {
+      success: false,
+      error: 'Too many incorrect attempts. Please request a new code.',
     }
   }
 
   // Success - delete OTP (one-time use)
-  await redis.del(otpKey)
+  await redis.del(otpKey, attemptsKey)
 
   return { success: true }
 }

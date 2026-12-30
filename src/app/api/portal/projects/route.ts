@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db'
-import { rateLimit } from '@/lib/rate-limit'
+import { rateLimit, rateLimitByIp } from '@/lib/rate-limit'
 import { parseBearerToken } from '@/lib/auth'
 import { verifyPortalSession } from '@/lib/portal-token'
 import { logError } from '@/lib/logging'
@@ -10,7 +10,7 @@ export const runtime = 'nodejs'
 export async function GET(request: NextRequest) {
   try {
     // Cheap network-layer guard against unauthenticated spammers before we touch JWT verify.
-    const ipLimit = await rateLimit(request, {
+    const ipLimit = await rateLimitByIp(request, {
       windowMs: 60 * 1000,
       maxRequests: 120,
       message: 'Too many requests. Please slow down.',
@@ -51,11 +51,7 @@ export async function GET(request: NextRequest) {
         status: true,
         dueDate: true,
         updatedAt: true,
-        approvedAt: true,
       },
-      orderBy: [
-        { updatedAt: 'desc' },
-      ],
     })
 
     // Sort: needs-attention (IN_REVIEW) first, then most recent activity.

@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { rateLimit } from '@/lib/rate-limit'
+import { rateLimitByIp } from '@/lib/rate-limit'
 import { parseBearerToken, revokePresentedTokens } from '@/lib/auth'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
+import { safeParseBodyTolerant } from '@/lib/validation'
 
 export const runtime = 'nodejs'
 
@@ -24,7 +25,7 @@ export async function POST(request: NextRequest) {
   const authMessages = messages?.auth || {}
 
   try {
-    const rateLimitResult = await rateLimit(request, {
+    const rateLimitResult = await rateLimitByIp(request, {
       windowMs: 60 * 1000,
       maxRequests: 60,
       message: authMessages.tooManyLogoutAttempts || 'Too many logout attempts. Please try again later.'
@@ -63,10 +64,7 @@ async function extractRefreshToken(request: NextRequest): Promise<string | null>
   }
   if (token) return token
 
-  try {
-    const parsed = await request.json()
-    return parsed?.refreshToken || null
-  } catch {
-    return null
-  }
+  const parsed = await safeParseBodyTolerant(request, { maxBytes: 16 * 1024 })
+  const bodyToken = parsed.success ? parsed.data?.refreshToken : null
+  return typeof bodyToken === 'string' && bodyToken ? bodyToken : null
 }

@@ -3,13 +3,13 @@ import { prisma } from '../lib/db'
 import { getRedisForQueue } from '../lib/redis'
 import { getCpuAllocation } from '../lib/cpu-config'
 import { transcodeVideo, getVideoMetadata } from '../lib/ffmpeg'
-import { downloadFile, uploadFile } from '../lib/storage'
+import { stageFileForRead, uploadFile } from '../lib/storage'
 import { CleanPreviewJob } from '../lib/queue'
-import { calculateOutputDimensions, RESOLUTION_PRESETS } from './video-processor-helpers'
+import { calculateOutputDimensions } from './video-processor-helpers'
 import { TEMP_DIR, trackJob, untrackJob } from './cleanup'
+import { toJobError } from './job-errors'
 import fs from 'fs'
 import path from 'path'
-import { pipeline } from 'stream/promises'
 import { logError, logMessage } from '../lib/logging'
 
 const DEBUG = process.env.DEBUG_WORKER === 'true'
@@ -40,7 +40,10 @@ async function processCleanPreview(job: Job<CleanPreviewJob>): Promise<void> {
     // Fetch the video to verify it exists and is approved
     const video = await prisma.video.findUnique({
       where: { id: videoId },
-      include: { project: true }
+      select: {
+        approved: true,
+        project: { select: { applyPreviewLut: true } }
+      }
     })
 
     if (!video) {
@@ -52,19 +55,15 @@ async function processCleanPreview(job: Job<CleanPreviewJob>): Promise<void> {
       return
     }
 
-    // Download original file to temp location
-    const tempInputPath = path.join(TEMP_DIR, `${videoId}-clean-original`)
-    tempFiles.input = tempInputPath
+    debugLog('Reading original file from:', originalStoragePath)
 
-    debugLog('Downloading original file from:', originalStoragePath)
-
-    const downloadStream = await downloadFile(originalStoragePath)
-    await pipeline(downloadStream, fs.createWriteStream(tempInputPath))
-
-    logMessage(`[CLEAN PREVIEW] Downloaded original file for video ${videoId}`)
+    const input = await stageFileForRead(originalStoragePath, path.join(TEMP_DIR, `${videoId}-clean-original`))
+    // Local storage is read in place; only a staged copy may be registered for cleanup.
+    if (input.temporary) tempFiles.input = input.path
+    const inputPath = input.path
 
     // Get video metadata
-    const metadata = await getVideoMetadata(tempInputPath)
+    const metadata = await getVideoMetadata(inputPath)
     debugLog('Video metadata:', metadata)
 
     // Calculate output dimensions
@@ -79,14 +78,14 @@ async function processCleanPreview(job: Job<CleanPreviewJob>): Promise<void> {
     logMessage(`[CLEAN PREVIEW] Transcoding clean preview for video ${videoId}`)
 
     await transcodeVideo({
-      inputPath: tempInputPath,
+      inputPath,
       outputPath: tempOutputPath,
       width: dimensions.width,
       height: dimensions.height,
+      duration: metadata.duration,
       watermarkText: undefined, // No watermark for clean preview!
       applyLut: video.project?.applyPreviewLut ?? true,
-      onProgress: async (progress) => {
-        await job.updateProgress(progress * 100)
+      onProgress: (progress) => {
         debugLog(`Transcode progress: ${(progress * 100).toFixed(1)}%`)
       }
     })
@@ -122,7 +121,7 @@ async function processCleanPreview(job: Job<CleanPreviewJob>): Promise<void> {
 
   } catch (error) {
     logError(`[CLEAN PREVIEW ERROR] Error processing clean preview for video ${videoId}:`, error)
-    throw error
+    throw toJobError(error)
 
   } finally {
     untrackJob(videoId)

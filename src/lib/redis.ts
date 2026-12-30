@@ -24,9 +24,9 @@ export function getRedis(): IORedis {
     db: REDIS_DB,
     maxRetriesPerRequest: 3,
     enableReadyCheck: true,
+    // Keep retrying at runtime: returning null ends the connection for the life of the process.
     retryStrategy: (times) => {
-      if (times > 3) {
-        logError('Redis connection failed after 3 retries')
+      if (process.env.NEXT_PHASE === 'phase-production-build') {
         return null
       }
       return Math.min(times * 100, 3000)
@@ -83,12 +83,6 @@ export function getRedisForQueue(): IORedis {
 
   return redisForQueue
 }
-
-/**
- * Alias for backwards compatibility
- * Some modules use getRedisConnection() instead of getRedis()
- */
-const getRedisConnection = getRedis
 
 /**
  * Atomically claim one use of a Redis token via Lua script.

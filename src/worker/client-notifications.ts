@@ -1,13 +1,25 @@
 import { prisma } from '../lib/db'
-import { getEmailSettings, getRecipientLocale, sendEmail } from '../lib/email'
+import { getEmailSettings, getRecipientLocales, sendEmail } from '../lib/email'
 import { generateNotificationSummaryEmail } from '../lib/email-templates'
 import { getProjectRecipients } from '../lib/recipients'
-import { generateShareUrl } from '../lib/url'
-import { getRedis } from '../lib/redis'
+import { buildShareUrl, getAppUrl } from '../lib/url'
 import { dropQueuedClientNotifications } from '../lib/notifications'
 import { buildUnsubscribeUrl, generateRecipientUnsubscribeToken } from '../lib/unsubscribe'
-import { getPeriodString, shouldSendNow, sendNotificationsWithRetry, normalizeNotificationDataTimecode } from './notification-helpers'
+import {
+  MAX_ATTEMPTS,
+  getDueSendTime,
+  getPeriodString,
+  normalizeNotificationDataTimecode,
+  partitionCancelledNotifications,
+  sendNotificationsWithRetry,
+} from './notification-helpers'
 import { logError, logMessage } from '../lib/logging'
+
+const PENDING_FOR_CLIENTS = {
+  sentToClients: false,
+  clientFailed: false,
+  clientAttempts: { lt: MAX_ATTEMPTS }
+}
 
 /**
  * Process client notification summaries
@@ -22,16 +34,11 @@ export async function processClientNotifications() {
     const timeStr = `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`
     logMessage(`[CLIENT] Checking for summaries to send (time: ${timeStr})`)
 
-    // Get all projects with pending client notifications
+    // Get all projects with pending client notifications. The rows themselves
+    // are loaded only for a project whose summary is due.
     const projects = await prisma.project.findMany({
       where: {
-        notificationQueue: {
-          some: {
-            sentToClients: false,
-            clientFailed: false,
-            clientAttempts: { lt: 3 }
-          }
-        }
+        notificationQueue: { some: PENDING_FOR_CLIENTS }
       },
       select: {
         id: true,
@@ -42,13 +49,8 @@ export async function processClientNotifications() {
         clientNotificationDay: true,
         lastClientNotificationSent: true,
         photoOnlyShare: true,
-        notificationQueue: {
-          where: {
-            sentToClients: false,
-            clientFailed: false,
-            clientAttempts: { lt: 3 }
-          },
-          orderBy: { createdAt: 'asc' }
+        _count: {
+          select: { notificationQueue: { where: PENDING_FOR_CLIENTS } }
         }
       }
     })
@@ -60,12 +62,18 @@ export async function processClientNotifications() {
 
     logMessage(`[CLIENT] Found ${projects.length} project(s) with unsent notifications`)
 
+    let baseUrl: string | undefined
+
     for (const project of projects) {
-      const pending = project.notificationQueue.length
+      const pending = project._count.notificationQueue
       logMessage(`[CLIENT] "${project.title}": ${project.clientNotificationSchedule} at ${project.clientNotificationTime || 'N/A'} (${pending} pending)`)
 
       if (project.photoOnlyShare) {
-        await dropQueuedClientNotifications(project.notificationQueue)
+        const queued = await prisma.notificationQueue.findMany({
+          where: { projectId: project.id, ...PENDING_FOR_CLIENTS },
+          select: { id: true }
+        })
+        await dropQueuedClientNotifications(queued)
         logMessage('[CLIENT]   Skip - photo-only delivery, pending video notifications dropped')
         continue
       }
@@ -76,7 +84,7 @@ export async function processClientNotifications() {
       }
 
       // Check if it's time to send based on project schedule
-      const shouldSend = shouldSendNow(
+      const sendTime = getDueSendTime(
         project.clientNotificationSchedule,
         project.clientNotificationTime,
         project.clientNotificationDay,
@@ -84,7 +92,7 @@ export async function processClientNotifications() {
         now
       )
 
-      if (!shouldSend) {
+      if (!sendTime) {
         const lastSentStr = project.lastClientNotificationSent
           ? new Date(project.lastClientNotificationSent).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })
           : 'never'
@@ -92,11 +100,21 @@ export async function processClientNotifications() {
         continue
       }
 
-      logMessage(`[CLIENT]   Sending summary now...`)
+      const pendingNotifications = await prisma.notificationQueue.findMany({
+        where: {
+          projectId: project.id,
+          ...PENDING_FOR_CLIENTS,
+          createdAt: { lte: sendTime }
+        },
+        orderBy: { createdAt: 'asc' }
+      })
 
-      if (project.notificationQueue.length === 0) {
+      if (pendingNotifications.length === 0) {
+        logMessage('[CLIENT]   Wait - nothing was queued before the last scheduled time')
         continue
       }
+
+      logMessage(`[CLIENT]   Sending summary now...`)
 
       // Get recipients with notifications enabled
       const allRecipients = await getProjectRecipients(project.id)
@@ -108,25 +126,12 @@ export async function processClientNotifications() {
       }
 
       const period = getPeriodString(project.clientNotificationSchedule)
-      const shareUrl = await generateShareUrl(project.slug)
+      baseUrl ??= await getAppUrl()
+      const shareUrl = buildShareUrl(baseUrl, project.slug)
 
       // Filter out cancelled notifications
-      const redis = getRedis()
-      const validNotifications: typeof project.notificationQueue = []
-      const cancelledNotificationIds: string[] = []
-
-      for (const notification of project.notificationQueue) {
-        const commentId = (notification.data as any).commentId
-        if (commentId) {
-          const isCancelled = await redis.get(`comment_cancelled:${commentId}`)
-          if (isCancelled) {
-            logMessage(`[CLIENT]   Skipping cancelled notification for comment ${commentId}`)
-            cancelledNotificationIds.push(notification.id)
-            continue
-          }
-        }
-        validNotifications.push(notification)
-      }
+      const { validNotifications, cancelledIds: cancelledNotificationIds } =
+        await partitionCancelledNotifications(pendingNotifications)
 
       // Clean up cancelled notifications from queue
       if (cancelledNotificationIds.length > 0) {
@@ -143,25 +148,20 @@ export async function processClientNotifications() {
 
       const notificationIds = validNotifications.map(n => n.id)
 
-      // Increment attempt counter before sending
-      await prisma.notificationQueue.updateMany({
-        where: { id: { in: notificationIds } },
-        data: { clientAttempts: { increment: 1 } }
-      })
-
-      const currentAttempts = project.notificationQueue[0]?.clientAttempts + 1 || 1
-      logMessage(`[CLIENT]   Attempt #${currentAttempts} for ${project.notificationQueue.length} notification(s)`)
+      logMessage(`[CLIENT]   Sending ${validNotifications.length} notification(s)`)
 
       // Send summary to each recipient
       const result = await sendNotificationsWithRetry({
         notificationIds,
-        currentAttempts,
         isClientNotification: true,
         logPrefix: '[CLIENT]  ',
-        onSuccess: async () => {
+        send: async () => {
           const notifications = validNotifications.map(n =>
             normalizeNotificationDataTimecode(n.data as any)
           )
+          let delivered = 0
+          let lastFailure: string | undefined
+          const recipientLocales = await getRecipientLocales(recipients.map(r => r.email!))
 
           for (const recipient of recipients) {
             let unsubscribeUrl: string | undefined
@@ -186,7 +186,7 @@ export async function processClientNotifications() {
               period,
               notifications,
               unsubscribeUrl,
-              locale: await getRecipientLocale(recipient.email!),
+              locale: recipientLocales.get(recipient.email!),
             })
 
             const result = await sendEmail({
@@ -196,11 +196,16 @@ export async function processClientNotifications() {
             })
 
             if (result.success) {
+              delivered++
               logMessage(`[CLIENT]     Sent to ${recipient.name || recipient.email}`)
             } else {
-              throw new Error(`Failed to send to ${recipient.email}: ${result.error}`)
+              lastFailure = `Failed to send to ${recipient.email}: ${result.error}`
+              logError(`[CLIENT]     ${lastFailure}`)
             }
           }
+
+          // Retrying the batch resends to everyone, so it only fails when nobody received it.
+          if (delivered === 0 && lastFailure) throw new Error(lastFailure)
         }
       })
 
@@ -210,7 +215,7 @@ export async function processClientNotifications() {
           where: { id: project.id },
           data: { lastClientNotificationSent: now }
         })
-        logMessage(`[CLIENT]   Summary sent (${project.notificationQueue.length} items to ${recipients.length} recipient(s))`)
+        logMessage(`[CLIENT]   Summary sent (${validNotifications.length} items to ${recipients.length} recipient(s))`)
       }
     }
 

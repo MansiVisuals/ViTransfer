@@ -1,8 +1,9 @@
+import { UnrecoverableError, type Job } from 'bullmq'
 import { prisma } from '@/lib/db'
 import { decrypt } from '@/lib/encryption'
 import { formatErrorForLog, logError as baseLogError, logMessage as baseLogMessage, sanitizeLogValue } from '@/lib/logging'
 import type { ExternalNotificationJob } from '@/lib/queue'
-import { sendAppriseNotification } from '@/worker/external-notifications/sendAppriseNotification'
+import { sendAppriseNotification, type AppriseNotificationResult } from '@/worker/external-notifications/sendAppriseNotification'
 
 type Provider = 'GOTIFY' | 'NTFY' | 'PUSHOVER' | 'TELEGRAM'
 
@@ -132,53 +133,84 @@ function safeErrorMessage(result: { error?: string } | null): string | null {
   return msg.slice(0, 500)
 }
 
-export async function processExternalNotificationJob(data: ExternalNotificationJob, jobId?: string): Promise<void> {
+async function recordDelivery(destinationId: string, eventType: string, success: boolean, error: string | null) {
+  await prisma.notificationDeliveryLog
+    .create({
+      data: {
+        destinationId,
+        eventType,
+        success,
+        error,
+      },
+    })
+    .catch(() => {
+      // Avoid failing the job on log errors.
+    })
+}
+
+/**
+ * Send one notification job to its destinations.
+ *
+ * A destination that fails to deliver is retried by failing the job, after the
+ * job has been narrowed to the destinations still outstanding. Jobs addressed to
+ * explicit destinations (tests) report their result at once and are not retried.
+ */
+export async function processExternalNotificationJob(job: Job<ExternalNotificationJob>): Promise<void> {
+  const data = job.data
+  const jobId = String(job.id ?? '?')
   const startedAt = Date.now()
   const notifyType = normalizeNotifyType(data.notifyType)
+  const explicitDestinations = !!data.destinationIds?.length
+  const canRetry = !explicitDestinations && job.attemptsMade + 1 < (job.opts.attempts ?? 1)
 
-  log(`Job ${jobId || '?'} started`, {
+  log(`Job ${jobId} started`, {
     eventType: data.eventType,
     notifyType,
-    destinationIds: data.destinationIds?.length ? data.destinationIds.length : undefined,
+    destinationIds: explicitDestinations ? data.destinationIds!.length : undefined,
+    retrying: data.retryDestinationIds?.length,
     title: data.title,
     bodyPreview: data.body ? safeTextPreview(data.body, 140) : undefined,
   })
 
-  const destinations = data.destinationIds?.length
-    ? await prisma.notificationDestination.findMany({
-        where: { id: { in: data.destinationIds } },
-      })
-    : await prisma.notificationDestination.findMany({
-        where: {
-          enabled: true,
-          subscriptions: {
-            some: {
-              eventType: data.eventType,
-              enabled: true,
-            },
-          },
-        },
-      })
+  const subscribed = {
+    enabled: true,
+    subscriptions: {
+      some: {
+        eventType: data.eventType,
+        enabled: true,
+      },
+    },
+  }
+
+  const destinations = await prisma.notificationDestination.findMany({
+    where: explicitDestinations
+      ? { id: { in: data.destinationIds } }
+      : data.retryDestinationIds
+        ? { ...subscribed, id: { in: data.retryDestinationIds } }
+        : subscribed,
+  })
 
   if (destinations.length === 0) {
-    log(`Job ${jobId || '?'} skipped (no matching destinations)`, {
+    log(`Job ${jobId} skipped (no matching destinations)`, {
       eventType: data.eventType,
     })
     return
   }
 
-  log(`Job ${jobId || '?'} sending`, {
+  log(`Job ${jobId} sending`, {
     eventType: data.eventType,
     destinations: destinations.length,
   })
 
   let sentCount = 0
   let failedCount = 0
+  const undelivered: Array<{ id: string; error: string }> = []
 
   for (const dest of destinations) {
-    let success = false
-    let error: string | null = null
     const destStartedAt = Date.now()
+    let url: string
+    let title: string
+    let body: string
 
     try {
       const provider = dest.provider as Provider
@@ -187,68 +219,85 @@ export async function processExternalNotificationJob(data: ExternalNotificationJ
         throw new Error('Missing notification secrets')
       }
 
-      const url = buildAppriseUrl(provider, dest.config, secrets || {})
-      const title = provider === 'TELEGRAM' ? normalizeTelegramText(data.title) : data.title
-      const body = provider === 'TELEGRAM' ? normalizeTelegramText(data.body) : data.body
-
-      const result = await sendAppriseNotification({
-        urls: [url],
-        title,
-        body,
-        notifyType,
-        timeoutMs: 10_000,
-      })
-
-      success = !!result.success
-      error = safeErrorMessage(result) || (success ? null : 'Notification failed')
-      if (success) {
-        sentCount += 1
-        log(`Sent → ${dest.name}`, {
-          provider,
-          destinationId: dest.id,
-          elapsedMs: Date.now() - destStartedAt,
-          destinations: result.destinations,
-        })
-      } else {
-        failedCount += 1
-        logError(`Failed → ${dest.name}`, {
-          provider,
-          destinationId: dest.id,
-          elapsedMs: Date.now() - destStartedAt,
-          error: error || 'Notification failed',
-          stderr: result.stderr ? safeTextPreview(result.stderr, 300) : undefined,
-        })
-      }
+      url = buildAppriseUrl(provider, dest.config, secrets || {})
+      title = provider === 'TELEGRAM' ? normalizeTelegramText(data.title) : data.title
+      body = provider === 'TELEGRAM' ? normalizeTelegramText(data.body) : data.body
     } catch (err) {
-      success = false
-      error = err instanceof Error ? redactUrlSecrets(err.message) : 'Notification failed'
+      // A destination that cannot be addressed stays broken on a retry
+      const error = err instanceof Error ? redactUrlSecrets(err.message) : 'Notification failed'
       failedCount += 1
       logError(`Failed → ${dest.name}`, {
         provider: dest.provider,
         destinationId: dest.id,
         elapsedMs: Date.now() - destStartedAt,
-        error: error || 'Notification failed',
+        error,
       })
+      await recordDelivery(dest.id, data.eventType, false, error)
+      continue
     }
 
-    await prisma.notificationDeliveryLog
-      .create({
-        data: {
-          destinationId: dest.id,
-          eventType: data.eventType,
-          success,
-          error,
-        },
+    // Must not throw: an error escaping here would retry the whole job, including
+    // the destinations that already received it.
+    const result: AppriseNotificationResult = await sendAppriseNotification({
+      urls: [url],
+      title,
+      body,
+      notifyType,
+      timeoutMs: 10_000,
+    }).catch((err) => ({
+      success: false,
+      error: err instanceof Error ? redactUrlSecrets(err.message) : 'Notification failed',
+    }))
+
+    if (result.success) {
+      sentCount += 1
+      log(`Sent → ${dest.name}`, {
+        provider: dest.provider,
+        destinationId: dest.id,
+        elapsedMs: Date.now() - destStartedAt,
+        destinations: result.destinations,
       })
-      .catch(() => {
-        // Avoid failing the job on log errors.
-      })
+      await recordDelivery(dest.id, data.eventType, true, safeErrorMessage(result))
+      continue
+    }
+
+    const error = safeErrorMessage(result) || 'Notification failed'
+    failedCount += 1
+    logError(`Failed → ${dest.name}`, {
+      provider: dest.provider,
+      destinationId: dest.id,
+      elapsedMs: Date.now() - destStartedAt,
+      error,
+      stderr: result.stderr ? safeTextPreview(result.stderr, 300) : undefined,
+    })
+
+    if (canRetry) {
+      undelivered.push({ id: dest.id, error })
+    } else {
+      await recordDelivery(dest.id, data.eventType, false, error)
+    }
   }
 
-  log(`Job ${jobId || '?'} done`, {
+  log(`Job ${jobId} done`, {
     eventType: data.eventType,
     sent: sentCount,
     failed: failedCount,
     elapsedMs: Date.now() - startedAt,
   })
+
+  if (undelivered.length === 0) return
+
+  try {
+    await job.updateData({ ...data, retryDestinationIds: undelivered.map((entry) => entry.id) })
+  } catch (err) {
+    // Retrying with the job as it was would resend to the destinations that already succeeded
+    for (const entry of undelivered) {
+      await recordDelivery(entry.id, data.eventType, false, entry.error)
+    }
+    throw new UnrecoverableError(
+      `${undelivered.length} destination(s) failed and the retry could not be scheduled: ${formatErrorForLog(err)}`
+    )
+  }
+
+  throw new Error(`${undelivered.length} of ${destinations.length} destination(s) failed, retrying`)
 }

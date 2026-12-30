@@ -5,7 +5,8 @@ type RangeTuple = { start: number; end: number }
 function parseEnvMb(name: string, fallbackMb: number, minMb: number, maxMb: number): number {
   const raw = process.env[name]
   const parsed = Number(raw)
-  if (!Number.isFinite(parsed)) {
+  // Number('') is 0, so an empty value must be caught before the bounds apply.
+  if (!raw?.trim() || !Number.isFinite(parsed)) {
     return fallbackMb * MB
   }
   const bounded = Math.min(Math.max(parsed, minMb), maxMb)

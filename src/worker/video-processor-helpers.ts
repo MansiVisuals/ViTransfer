@@ -1,9 +1,9 @@
+import { UnrecoverableError } from 'bullmq'
 import { prisma } from '../lib/db'
-import { downloadFile, uploadFile } from '../lib/storage'
+import { stageFileForRead, uploadFile } from '../lib/storage'
 import { transcodeVideo, generateThumbnail, getVideoMetadata, VideoMetadata } from '../lib/ffmpeg'
 import fs from 'fs'
 import path from 'path'
-import { pipeline } from 'stream/promises'
 import { TEMP_DIR } from './cleanup'
 import { logError, logMessage } from '../lib/logging'
 
@@ -21,18 +21,20 @@ const THUMBNAIL_CONFIG = {
   max: 10           // Maximum 10 seconds
 } as const
 
-const PROGRESS_WEIGHTS = {
-  transcode: 0.8,   // Transcoding is 80% of total progress
-  thumbnail: 0.2    // Thumbnail is remaining 20%
-} as const
+// Transcoding accounts for 80% of reported progress; the thumbnail and upload take the rest
+const TRANSCODE_PROGRESS_WEIGHT = 0.8
 
+// MIME strings as file-type reports them (it uses video/matroska and video/vnd.avi).
 const VALID_VIDEO_TYPES = [
   'video/mp4',
+  'video/x-m4v',
   'video/quicktime',
+  'video/vnd.avi',
   'video/x-msvideo',
-  'video/webm',
-  'video/x-matroska',
   'video/avi',
+  'video/webm',
+  'video/matroska',
+  'video/x-matroska',
   'video/x-ms-wmv',
   'video/mpeg'
 ] as const
@@ -57,7 +59,6 @@ export interface ProcessingSettings {
 export interface VideoInfo {
   path: string
   metadata: VideoMetadata
-  fileSize: number
 }
 
 export interface OutputDimensions {
@@ -76,50 +77,58 @@ export function debugLog(message: string, data?: any) {
 }
 
 /**
- * Download video from storage and validate content
+ * Temp path for one run of a video job. The id stays in front so the temp
+ * cleanup can tell which job owns the file.
+ */
+function tempPath(videoId: string, runId: string, name: string): string {
+  return path.join(TEMP_DIR, `${videoId}-${runId}-${name}`)
+}
+
+/**
+ * Locate the original (downloading it first in S3 mode) and validate its content.
+ * Content that can never be processed fails the job without retries.
  */
 export async function downloadAndValidateVideo(
   videoId: string,
   storagePath: string,
-  tempFiles: TempFiles
+  tempFiles: TempFiles,
+  runId: string
 ): Promise<VideoInfo> {
   debugLog('Starting download and validation...')
 
-  const tempInputPath = path.join(TEMP_DIR, `${videoId}-original`)
-  tempFiles.input = tempInputPath
-
-  debugLog('Downloading from:', storagePath)
-  debugLog('Temp path:', tempInputPath)
+  debugLog('Reading from:', storagePath)
 
   const downloadStart = Date.now()
-  const downloadStream = await downloadFile(storagePath)
-  await pipeline(downloadStream, fs.createWriteStream(tempInputPath))
-  const downloadTime = Date.now() - downloadStart
+  const input = await stageFileForRead(storagePath, tempPath(videoId, runId, 'original'))
+  // Local storage is read in place; only a staged copy may be registered for cleanup.
+  if (input.temporary) tempFiles.input = input.path
+  const inputPath = input.path
 
-  logMessage(`[WORKER] Downloaded original file for video ${videoId} in ${(downloadTime / 1000).toFixed(2)}s`)
-
-  const stats = fs.statSync(tempInputPath)
-  if (stats.size === 0) {
-    throw new Error('Downloaded file is empty')
+  if (input.temporary) {
+    const downloadTime = Date.now() - downloadStart
+    logMessage(`[WORKER] Downloaded original file for video ${videoId} in ${(downloadTime / 1000).toFixed(2)}s`)
   }
 
-  const fileSize = stats.size
-  logMessage(`[WORKER] Downloaded file size: ${(fileSize / 1024 / 1024).toFixed(2)} MB`)
+  const stats = fs.statSync(inputPath)
+  if (stats.size === 0) {
+    throw new UnrecoverableError('Original file is empty')
+  }
+
+  logMessage(`[WORKER] Original file size: ${(stats.size / 1024 / 1024).toFixed(2)} MB`)
 
   debugLog('File verification passed')
-  debugLog('Download speed:', (fileSize / 1024 / 1024 / (downloadTime / 1000)).toFixed(2) + ' MB/s')
 
   // Validate file content (magic bytes)
   debugLog('Validating magic bytes...')
 
   const { fileTypeFromFile } = await import('file-type')
-  const fileType = await fileTypeFromFile(tempInputPath)
+  const fileType = await fileTypeFromFile(inputPath)
   if (!fileType) {
-    throw new Error('Could not determine file type from content')
+    throw new UnrecoverableError('Could not determine file type from content')
   }
 
   if (!VALID_VIDEO_TYPES.includes(fileType.mime as any)) {
-    throw new Error(`File content does not match a valid video format. Detected: ${fileType.mime}`)
+    throw new UnrecoverableError(`File content does not match a valid video format. Detected: ${fileType.mime}`)
   }
 
   logMessage(`[WORKER] Magic byte validation passed - detected type: ${fileType.mime}`)
@@ -128,17 +137,30 @@ export async function downloadAndValidateVideo(
   debugLog('Extracting video metadata...')
 
   const metadataStart = Date.now()
-  const metadata = await getVideoMetadata(tempInputPath)
+  const metadata = await getVideoMetadata(inputPath)
   const metadataTime = Date.now() - metadataStart
 
   logMessage(`[WORKER] Video metadata:`, metadata)
   debugLog('Metadata extraction took:', (metadataTime / 1000).toFixed(2) + ' s')
 
   return {
-    path: tempInputPath,
-    metadata,
-    fileSize
+    path: inputPath,
+    metadata
   }
+}
+
+/**
+ * Default watermark, reduced to the characters the drawtext validator accepts
+ * so that any project title or version label yields a usable watermark.
+ */
+function defaultWatermarkText(title?: string | null, versionLabel?: string | null): string {
+  const text = `PREVIEW-${title || 'PROJECT'}-${versionLabel || 'v1'}`
+    .normalize('NFKD')
+    .replace(/[^a-zA-Z0-9\s\-_.()]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 100)
+  return text || 'PREVIEW'
 }
 
 /**
@@ -150,25 +172,26 @@ export async function fetchProcessingSettings(
 ): Promise<ProcessingSettings> {
   debugLog('Fetching processing settings...')
 
-  const project = await prisma.project.findUnique({
-    where: { id: projectId },
-    select: {
-      title: true,
-      previewResolution: true,
-      skipTranscoding: true,
-      watermarkEnabled: true,
-      watermarkText: true,
-      watermarkPositions: true,
-      watermarkOpacity: true,
-      watermarkFontSize: true,
-      applyPreviewLut: true,
-    },
-  })
-
-  const video = await prisma.video.findUnique({
-    where: { id: videoId },
-    select: { versionLabel: true },
-  })
+  const [project, video] = await Promise.all([
+    prisma.project.findUnique({
+      where: { id: projectId },
+      select: {
+        title: true,
+        previewResolution: true,
+        skipTranscoding: true,
+        watermarkEnabled: true,
+        watermarkText: true,
+        watermarkPositions: true,
+        watermarkOpacity: true,
+        watermarkFontSize: true,
+        applyPreviewLut: true,
+      },
+    }),
+    prisma.video.findUnique({
+      where: { id: videoId },
+      select: { versionLabel: true },
+    }),
+  ])
 
   debugLog('Project settings:', {
     title: project?.title,
@@ -177,7 +200,7 @@ export async function fetchProcessingSettings(
   })
 
   const watermarkText = project?.watermarkEnabled
-    ? (project.watermarkText || `PREVIEW-${project.title || 'PROJECT'}-${video?.versionLabel || 'v1'}`)
+    ? (project.watermarkText || defaultWatermarkText(project.title, video?.versionLabel))
     : undefined
 
   debugLog('Final watermark text:', watermarkText || '(no watermark)')
@@ -262,9 +285,10 @@ export async function processPreview(
   dimensions: OutputDimensions,
   settings: ProcessingSettings,
   tempFiles: TempFiles,
-  duration: number
+  duration: number,
+  runId: string
 ): Promise<string> {
-  const tempPreviewPath = path.join(TEMP_DIR, `${videoId}-preview.mp4`)
+  const tempPreviewPath = tempPath(videoId, runId, 'preview.mp4')
   tempFiles.preview = tempPreviewPath
 
   debugLog('Starting video transcoding...')
@@ -277,6 +301,7 @@ export async function processPreview(
     outputPath: tempPreviewPath,
     width: dimensions.width,
     height: dimensions.height,
+    duration,
     watermarkText: settings.watermarkText,
     watermarkPositions: settings.watermarkPositions,
     watermarkOpacity: settings.watermarkOpacity,
@@ -294,7 +319,7 @@ export async function processPreview(
         try {
           await prisma.video.update({
             where: { id: videoId },
-            data: { processingProgress: progress * PROGRESS_WEIGHTS.transcode },
+            data: { processingProgress: Math.round(progress * TRANSCODE_PROGRESS_WEIGHT * 100) },
           })
         } catch (err) {
           logError(`[WORKER] Progress update failed for video ${videoId}:`, err)
@@ -338,15 +363,18 @@ export async function processThumbnail(
   projectId: string,
   inputPath: string,
   duration: number,
-  tempFiles: TempFiles
+  tempFiles: TempFiles,
+  runId: string
 ): Promise<string> {
   // Calculate thumbnail timestamp using constants
+  // Seeking past the end yields no frame, so very short clips are sampled at their midpoint.
   const timestamp = Math.min(
     Math.max(duration * THUMBNAIL_CONFIG.percentage, THUMBNAIL_CONFIG.min),
-    THUMBNAIL_CONFIG.max
+    THUMBNAIL_CONFIG.max,
+    duration > 0 ? duration / 2 : THUMBNAIL_CONFIG.max
   )
 
-  const tempThumbnailPath = path.join(TEMP_DIR, `${videoId}-thumb.jpg`)
+  const tempThumbnailPath = tempPath(videoId, runId, 'thumb.jpg')
   tempFiles.thumbnail = tempThumbnailPath
 
   debugLog('Generating thumbnail...')

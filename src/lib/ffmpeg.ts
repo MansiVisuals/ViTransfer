@@ -2,13 +2,25 @@ import { spawn } from 'child_process'
 import fs from 'fs'
 import path from 'path'
 import os from 'os'
-import crypto from 'crypto'
 import { getCpuAllocation } from './cpu-config'
 import { logError, logMessage } from './logging'
+import { ProcessTimeoutError, formatTimeLimit, watchChildProcess } from './process-watchdog'
 
 // Debug mode - outputs verbose FFmpeg logs
 // Enable with: DEBUG_WORKER=true environment variable
 const DEBUG = process.env.DEBUG_WORKER === 'true'
+
+// Only the tail of FFmpeg's log is kept, and only its error lines reach the stored message.
+const STDERR_TAIL_CHARS = 8192
+const ERROR_SUMMARY_LINES = 5
+const ERROR_SUMMARY_CHARS = 1000
+
+// Probing and single-frame work finish in seconds, so a fixed ceiling is safe.
+// A transcode has no upper bound on run time: it is stopped only when it stops
+// producing output.
+const PROBE_TIMEOUT_MS = 10 * 60 * 1000
+const STILL_TIMEOUT_MS = 15 * 60 * 1000
+const TRANSCODE_STALL_TIMEOUT_MS = 30 * 60 * 1000
 
 // Use system-installed ffmpeg (installed via apk in Dockerfile)
 const ffmpegPath = 'ffmpeg'
@@ -17,6 +29,13 @@ const ffprobePath = 'ffprobe'
 // 'faster' is the speed/size sweet spot for CRF-based review proxies; FFMPEG_PRESET overrides
 const VALID_PRESETS = ['ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium', 'slow', 'slower', 'veryslow']
 const FFMPEG_PRESET = VALID_PRESETS.includes(process.env.FFMPEG_PRESET ?? '') ? process.env.FFMPEG_PRESET! : 'faster'
+
+const PROGRESS_LINE = /^(frame|fps|stream_\d+_\d+_q|bitrate|total_size|out_time_us|out_time_ms|out_time|dup_frames|drop_frames|speed|progress)=/
+const ERROR_LINE = /error|invalid|not found|no such file|moov atom|failed|unable to|could not|cannot|permission denied/i
+
+// Above this, r_frame_rate is a container time base (600, 1000, 90000) rather than a frame rate.
+const MAX_NOMINAL_FPS = 240
+const NTSC_RATES = [24000 / 1001, 30000 / 1001, 60000 / 1001, 120000 / 1001]
 
 export interface VideoMetadata {
   duration: number
@@ -27,37 +46,63 @@ export interface VideoMetadata {
 }
 
 /**
- * Validate and sanitize watermark text for FFmpeg
+ * The lines of an FFmpeg log that explain a failure, or its last lines when
+ * none stand out.
+ */
+function summarizeStderr(stderr: string): string {
+  const lines = stderr
+    .split(/[\r\n]+/)
+    .map(line => line.trim())
+    .filter(line => line && !PROGRESS_LINE.test(line))
+  const errorLines = lines.filter(line => ERROR_LINE.test(line))
+  const summary = (errorLines.length > 0 ? errorLines : lines).slice(-ERROR_SUMMARY_LINES).join('; ')
+
+  return summary.slice(-ERROR_SUMMARY_CHARS) || 'Unknown error'
+}
+
+/**
+ * Validate watermark text for the drawtext filter
  * Defense-in-depth: validates even if upstream validation exists
  *
- * @param text - The watermark text to validate
- * @returns Sanitized text safe for FFmpeg
  * @throws Error if text contains invalid characters or exceeds length limit
  */
-function validateAndSanitizeWatermarkText(text: string): string {
+function validateWatermarkText(text: string): void {
   if (text.length > 100) {
     throw new Error('Watermark text exceeds 100 character limit')
   }
 
-  // Check for invalid characters (only alphanumeric, spaces, and safe punctuation)
+  // Only alphanumeric, spaces, and safe punctuation: nothing drawtext could interpret
   const invalidChars = text.match(/[^a-zA-Z0-9\s\-_.()]/g)
   if (invalidChars) {
     const uniqueInvalid = [...new Set(invalidChars)].join(', ')
     throw new Error(`Watermark text contains invalid characters: ${uniqueInvalid}`)
   }
+}
 
-  // Sanitize by removing any potentially dangerous characters (should be none at this point)
-  const sanitized = text.replace(/[^a-zA-Z0-9\s\-_.()]/g, '')
+function parseFrameRate(value: unknown): number | undefined {
+  if (typeof value !== 'string') return undefined
+  const [num, den = 1] = value.split('/').map(Number)
+  const rate = num / den
+  return Number.isFinite(rate) && rate > 0 ? rate : undefined
+}
 
-  // Escape for FFmpeg drawtext filter (defense-in-depth)
-  // Escape all special characters that FFmpeg might interpret
-  return sanitized
-    .replace(/\\/g, '\\\\')  // Backslash first (prevents double-escaping)
-    .replace(/'/g, "\\'")    // Single quote
-    .replace(/:/g, '\\:')    // Colon (used in filter syntax)
-    .replace(/%/g, '\\%')    // Percent (used in FFmpeg expressions)
-    .replace(/\[/g, '\\[')   // Square brackets (used in filter syntax)
-    .replace(/\]/g, '\\]')
+/**
+ * Frame rate for timecode maths.
+ *
+ * r_frame_rate is the nominal rate and is exact for constant-frame-rate files.
+ * With irregular timestamps it degrades to the container time base, and the
+ * average is used instead, snapped to a rate that timecode can count in.
+ */
+function resolveFrameRate(videoStream: any): number | undefined {
+  const nominal = parseFrameRate(videoStream.r_frame_rate)
+  const average = parseFrameRate(videoStream.avg_frame_rate)
+
+  if (nominal && nominal <= MAX_NOMINAL_FPS) return nominal
+  if (!average) return undefined
+  if (nominal && nominal <= average * 1.5) return nominal
+
+  const ntsc = NTSC_RATES.find(rate => Math.abs(average - rate) / rate < 0.001)
+  return ntsc ?? Math.max(1, Math.round(average))
 }
 
 export async function getVideoMetadata(inputPath: string): Promise<VideoMetadata> {
@@ -75,7 +120,8 @@ export async function getVideoMetadata(inputPath: string): Promise<VideoMetadata
       logMessage('[FFPROBE DEBUG] Input file:', inputPath)
     }
 
-    const ffprobe = spawn(ffprobePath, args)
+    const ffprobe = spawn(ffprobePath, args, { stdio: ['ignore', 'pipe', 'pipe'] })
+    const watchdog = watchChildProcess(ffprobe, PROBE_TIMEOUT_MS)
     let stdout = ''
     let stderr = ''
 
@@ -89,7 +135,7 @@ export async function getVideoMetadata(inputPath: string): Promise<VideoMetadata
 
     ffprobe.stderr.on('data', (data) => {
       const text = data.toString()
-      stderr += text
+      stderr = (stderr + text).slice(-STDERR_TAIL_CHARS)
       if (DEBUG) {
         logMessage('[FFPROBE STDERR]', text.trim())
       }
@@ -100,19 +146,13 @@ export async function getVideoMetadata(inputPath: string): Promise<VideoMetadata
         logMessage('[FFPROBE DEBUG] Process exited with code:', code)
       }
 
-      if (code !== 0) {
-        // Extract useful error information from stderr
-        const errorLines = stderr.split('\n').filter(line =>
-          line.includes('error') ||
-          line.includes('Error') ||
-          line.includes('Invalid') ||
-          line.includes('not found') ||
-          line.includes('moov atom')
-        )
+      if (watchdog.expired()) {
+        reject(new ProcessTimeoutError(`ffprobe did not finish within ${formatTimeLimit(PROBE_TIMEOUT_MS)} and was stopped`))
+        return
+      }
 
-        const errorMessage = errorLines.length > 0
-          ? errorLines.join('; ')
-          : stderr || 'Unknown error'
+      if (code !== 0) {
+        const errorMessage = summarizeStderr(stderr)
 
         if (DEBUG) {
           logError('[FFPROBE DEBUG] Error detected:', errorMessage)
@@ -141,18 +181,20 @@ export async function getVideoMetadata(inputPath: string): Promise<VideoMetadata
           return
         }
 
-        // Parse frame rate
-        let fps: number | undefined
-        if (videoStream.r_frame_rate) {
-          const [num, den] = videoStream.r_frame_rate.split('/').map(Number)
-          fps = den ? num / den : undefined
-        }
+        // FFmpeg and players apply the display rotation, so a clip stored sideways
+        // is reported with the dimensions it is shown at.
+        const rotation = Number(
+          videoStream.side_data_list?.find((entry: any) => entry.rotation !== undefined)?.rotation
+            ?? videoStream.tags?.rotate
+            ?? 0
+        )
+        const isSideways = Math.abs(Math.round(rotation)) % 180 === 90
 
         const result = {
           duration: parseFloat(metadata.format.duration) || 0,
-          width: videoStream.width || 0,
-          height: videoStream.height || 0,
-          fps,
+          width: (isSideways ? videoStream.height : videoStream.width) || 0,
+          height: (isSideways ? videoStream.width : videoStream.height) || 0,
+          fps: resolveFrameRate(videoStream),
           codec: videoStream.codec_name,
         }
 
@@ -175,6 +217,92 @@ export async function getVideoMetadata(inputPath: string): Promise<VideoMetadata
   })
 }
 
+interface FfmpegRun {
+  args: string[]
+  /** Tag for DEBUG log lines */
+  tag: string
+  /** How long the process may go without progress before it is stopped */
+  idleLimitMs: number
+  /** Output file whose growth counts as progress */
+  outputPath?: string
+  /** Receives each stderr chunk; returns true when the chunk shows progress */
+  onStderr?: (text: string) => boolean
+  describeFailure: (code: number | null, summary: string) => string
+  describeTimeout: () => string
+}
+
+function fileState(filePath: string): string | undefined {
+  try {
+    const stats = fs.statSync(filePath)
+    return `${stats.size}:${stats.mtimeMs}`
+  } catch {
+    return undefined
+  }
+}
+
+function runFfmpeg(run: FfmpegRun): Promise<void> {
+  const { args, tag, outputPath } = run
+
+  if (DEBUG) {
+    logMessage(`[${tag}] Executing:`, 'nice -n 10', ffmpegPath, args.join(' '))
+  }
+
+  return new Promise((resolve, reject) => {
+    // Run FFmpeg with lower CPU priority (nice 10) to prevent system freeze
+    // This allows other processes to remain responsive during video processing
+    // nice values: -20 (highest priority) to 19 (lowest priority), default is 0
+    // Only stderr is read: an unread stdout pipe would block FFmpeg once it filled
+    const ffmpeg = spawn('nice', ['-n', '10', ffmpegPath, ...args], {
+      stdio: ['ignore', 'ignore', 'pipe']
+    })
+    const watchdog = watchChildProcess(
+      ffmpeg,
+      run.idleLimitMs,
+      outputPath ? () => fileState(outputPath) : undefined
+    )
+    let stderr = ''
+
+    if (DEBUG) {
+      logMessage(`[${tag}] Process spawned, PID:`, ffmpeg.pid)
+    }
+
+    ffmpeg.stderr.on('data', (data) => {
+      const text = data.toString()
+      stderr = (stderr + text).slice(-STDERR_TAIL_CHARS)
+
+      if (DEBUG) {
+        logMessage(`[${tag} STDERR]`, text.trim())
+      }
+
+      if (run.onStderr?.(text)) watchdog.touch()
+    })
+
+    ffmpeg.on('close', (code) => {
+      if (DEBUG) {
+        logMessage(`[${tag}] Process exited with code:`, code)
+      }
+
+      if (watchdog.expired()) {
+        reject(new ProcessTimeoutError(run.describeTimeout()))
+      } else if (code === 0) {
+        resolve()
+      } else {
+        if (DEBUG) {
+          logError(`[${tag}] Failed, stderr tail:`, stderr)
+        }
+        reject(new Error(run.describeFailure(code, summarizeStderr(stderr))))
+      }
+    })
+
+    ffmpeg.on('error', (err) => {
+      if (DEBUG) {
+        logError(`[${tag}] Failed to spawn FFmpeg:`, err)
+      }
+      reject(new Error(`Failed to start FFmpeg: ${err.message}`))
+    })
+  })
+}
+
 type WatermarkPosition = 'center' | 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right'
 type WatermarkFontSize = 'small' | 'medium' | 'large'
 
@@ -183,6 +311,8 @@ export interface TranscodeOptions {
   outputPath: string
   width: number
   height: number
+  /** Input duration in seconds, when the caller has already probed the file */
+  duration?: number
   watermarkText?: string
   watermarkPositions?: string // comma-separated positions, e.g. "center,bottom-right"
   watermarkOpacity?: number // 10-100
@@ -225,13 +355,8 @@ export async function transcodeVideo(options: TranscodeOptions): Promise<void> {
     })
   }
 
-  // Get video metadata for duration (needed for progress calculation)
-  const metadata = await getVideoMetadata(inputPath)
-  const duration = metadata.duration
-
-  if (DEBUG) {
-    logMessage('[FFMPEG DEBUG] Input video metadata:', metadata)
-  }
+  // Duration is needed for progress calculation
+  const duration = options.duration ?? (await getVideoMetadata(inputPath)).duration
 
   // Build video filters
   const filters: string[] = []
@@ -240,16 +365,15 @@ export async function transcodeVideo(options: TranscodeOptions): Promise<void> {
   filters.push(`scale=${width}:${height}`)
 
   // Add watermark if specified
-  let watermarkTextFile: string | null = null
+  let watermarkDir: string | null = null
   if (watermarkText) {
-    // Validate and sanitize watermark text (defense-in-depth)
-    const validatedText = validateAndSanitizeWatermarkText(watermarkText)
+    validateWatermarkText(watermarkText)
 
     // SECURITY: Write watermark to secure temp directory instead of inline
     // mkdtempSync creates a directory with restricted permissions (0700)
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'watermark-'))
-    watermarkTextFile = path.join(tmpDir, 'text.txt')
-    fs.writeFileSync(watermarkTextFile, validatedText, 'utf-8')
+    watermarkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'watermark-'))
+    const watermarkTextFile = path.join(watermarkDir, 'text.txt')
+    fs.writeFileSync(watermarkTextFile, watermarkText, 'utf-8')
 
     // Parse positions (comma-separated, default: center)
     const positionsStr = options.watermarkPositions || 'center'
@@ -307,6 +431,7 @@ export async function transcodeVideo(options: TranscodeOptions): Promise<void> {
     logMessage('[FFMPEG DEBUG] Built filter complex:', filterComplex)
   }
 
+  // No -level: libx264 picks the lowest level the frame size and rate fit in.
   const args = [
     '-v', 'verbose', // Enable verbose logging for debug
     '-i', inputPath,
@@ -316,7 +441,6 @@ export async function transcodeVideo(options: TranscodeOptions): Promise<void> {
     '-crf', '23', // Constant Rate Factor: 18-28 range (lower = better quality, 23 is default)
     '-threads', threads.toString(),
     '-profile:v', 'high',
-    '-level', '4.1',
     '-pix_fmt', 'yuv420p', // Ensure compatibility with all players (especially Safari/iOS)
     '-c:a', 'aac',
     '-b:a', '128k', // Reduced from 192k to 128k (sufficient for most use cases, saves bandwidth)
@@ -328,103 +452,55 @@ export async function transcodeVideo(options: TranscodeOptions): Promise<void> {
     outputPath
   ]
 
-  if (DEBUG) {
-    logMessage('[FFMPEG DEBUG] Executing command:', 'nice -n 10', ffmpegPath, args.join(' '))
-  }
+  let encodedSeconds = 0
 
-  return new Promise((resolve, reject) => {
-    // Run FFmpeg with lower CPU priority (nice 10) to prevent system freeze
-    // This allows other processes to remain responsive during video processing
-    // nice values: -20 (highest priority) to 19 (lowest priority), default is 0
-    const ffmpeg = spawn('nice', ['-n', '10', ffmpegPath, ...args], {
-      stdio: ['ignore', 'pipe', 'pipe']
-    })
-    let stderr = ''
+  try {
+    await runFfmpeg({
+      args,
+      tag: 'FFMPEG DEBUG',
+      idleLimitMs: TRANSCODE_STALL_TIMEOUT_MS,
+      // Covers the faststart pass, which rewrites the file without reporting progress.
+      outputPath,
+      onStderr: (text) => {
+        // Log errors and warnings (even when not in debug mode)
+        if (!DEBUG && (text.includes('error') || text.includes('Error') || text.includes('failed'))) {
+          logError('FFmpeg stderr:', text)
+        }
 
-    if (DEBUG) {
-      logMessage('[FFMPEG DEBUG] FFmpeg process spawned, PID:', ffmpeg.pid)
-    }
-
-    ffmpeg.stderr.on('data', (data) => {
-      const text = data.toString()
-      stderr += text
-
-      if (DEBUG) {
-        logMessage('[FFMPEG STDERR]', text.trim())
-      }
-
-      if (onProgress && duration > 0) {
         const timeMatch = text.match(/time=(\d{2}):(\d{2}):(\d{2}\.\d{2})/)
-        if (timeMatch) {
-          const hours = parseInt(timeMatch[1], 10)
-          const minutes = parseInt(timeMatch[2], 10)
-          const seconds = parseFloat(timeMatch[3])
-          const currentTime = hours * 3600 + minutes * 60 + seconds
+        if (!timeMatch) return false
+
+        const hours = parseInt(timeMatch[1], 10)
+        const minutes = parseInt(timeMatch[2], 10)
+        const seconds = parseFloat(timeMatch[3])
+        const currentTime = hours * 3600 + minutes * 60 + seconds
+
+        if (onProgress && duration > 0) {
           const progress = Math.min(currentTime / duration, 1)
           if (DEBUG) {
             logMessage('[FFMPEG DEBUG] Progress:', Math.round(progress * 100) + '%')
           }
           onProgress(progress)
         }
-      }
 
-      // Log errors and warnings (even when not in debug mode)
-      if (!DEBUG && (text.includes('error') || text.includes('Error') || text.includes('failed'))) {
-        logError('FFmpeg stderr:', text)
-      }
+        // The report repeats while FFmpeg is blocked, so only an advancing position counts.
+        if (currentTime <= encodedSeconds) return false
+        encodedSeconds = currentTime
+        return true
+      },
+      describeFailure: (code, summary) => `FFmpeg exited with code ${code}: ${summary}`,
+      describeTimeout: () =>
+        `FFmpeg made no progress for ${formatTimeLimit(TRANSCODE_STALL_TIMEOUT_MS)} and was stopped`,
     })
-
-    ffmpeg.on('close', (code) => {
-      // Cleanup watermark temp file
-      if (watermarkTextFile && fs.existsSync(watermarkTextFile)) {
-        try {
-          const tmpDir = path.dirname(watermarkTextFile)
-          fs.unlinkSync(watermarkTextFile)
-          fs.rmdirSync(tmpDir)
-          if (DEBUG) {
-            logMessage('[FFMPEG DEBUG] Cleaned up watermark temp file:', watermarkTextFile)
-          }
-        } catch (cleanupErr) {
-          logError('Failed to cleanup watermark temp file:', cleanupErr)
-        }
+  } finally {
+    if (watermarkDir) {
+      try {
+        fs.rmSync(watermarkDir, { recursive: true, force: true })
+      } catch (cleanupErr) {
+        logError('Failed to cleanup watermark temp file:', cleanupErr)
       }
-
-      if (DEBUG) {
-        logMessage('[FFMPEG DEBUG] Process exited with code:', code)
-      }
-
-      if (code === 0) {
-        if (DEBUG) {
-          logMessage('[FFMPEG DEBUG] Transcoding completed successfully')
-        }
-        resolve()
-      } else {
-        if (DEBUG) {
-          logError('[FFMPEG DEBUG] Transcoding failed with code:', code)
-          logError('[FFMPEG DEBUG] Full stderr output:', stderr)
-        }
-        reject(new Error(`FFmpeg exited with code ${code}: ${stderr}`))
-      }
-    })
-
-    ffmpeg.on('error', (err) => {
-      // Cleanup watermark temp file and directory on error
-      if (watermarkTextFile && fs.existsSync(watermarkTextFile)) {
-        try {
-          const tmpDir = path.dirname(watermarkTextFile)
-          fs.unlinkSync(watermarkTextFile)
-          fs.rmdirSync(tmpDir)
-        } catch (cleanupErr) {
-          logError('Failed to cleanup watermark temp file:', cleanupErr)
-        }
-      }
-
-      if (DEBUG) {
-        logError('[FFMPEG DEBUG] Failed to spawn FFmpeg:', err)
-      }
-      reject(new Error(`Failed to start FFmpeg: ${err.message}`))
-    })
-  })
+    }
+  }
 }
 
 export async function generateThumbnail(
@@ -451,53 +527,13 @@ export async function generateThumbnail(
     outputPath
   ]
 
-  if (DEBUG) {
-    logMessage('[FFMPEG DEBUG] Thumbnail command:', 'nice -n 10', ffmpegPath, args.join(' '))
-  }
-
-  return new Promise((resolve, reject) => {
-    // Run with lower CPU priority to keep system responsive
-    const ffmpeg = spawn('nice', ['-n', '10', ffmpegPath, ...args], {
-      stdio: ['ignore', 'pipe', 'pipe']
-    })
-    let stderr = ''
-
-    if (DEBUG) {
-      logMessage('[FFMPEG DEBUG] Thumbnail process spawned, PID:', ffmpeg.pid)
-    }
-
-    ffmpeg.stderr.on('data', (data) => {
-      const text = data.toString()
-      stderr += text
-      if (DEBUG) {
-        logMessage('[FFMPEG THUMBNAIL STDERR]', text.trim())
-      }
-    })
-
-    ffmpeg.on('close', (code) => {
-      if (DEBUG) {
-        logMessage('[FFMPEG DEBUG] Thumbnail process exited with code:', code)
-      }
-
-      if (code === 0) {
-        if (DEBUG) {
-          logMessage('[FFMPEG DEBUG] Thumbnail generated successfully')
-        }
-        resolve()
-      } else {
-        if (DEBUG) {
-          logError('[FFMPEG DEBUG] Thumbnail generation failed:', stderr)
-        }
-        reject(new Error(`FFmpeg thumbnail generation failed: ${stderr}`))
-      }
-    })
-
-    ffmpeg.on('error', (err) => {
-      if (DEBUG) {
-        logError('[FFMPEG DEBUG] Failed to spawn FFmpeg for thumbnail:', err)
-      }
-      reject(new Error(`Failed to start FFmpeg: ${err.message}`))
-    })
+  await runFfmpeg({
+    args,
+    tag: 'FFMPEG THUMBNAIL',
+    idleLimitMs: STILL_TIMEOUT_MS,
+    describeFailure: (_code, summary) => `FFmpeg thumbnail generation failed: ${summary}`,
+    describeTimeout: () =>
+      `FFmpeg thumbnail generation did not finish within ${formatTimeLimit(STILL_TIMEOUT_MS)} and was stopped`,
   })
 }
 
@@ -517,26 +553,12 @@ export async function generateWaveformImage(
     outputPath
   ]
 
-  return new Promise((resolve, reject) => {
-    const ffmpeg = spawn('nice', ['-n', '10', ffmpegPath, ...args], {
-      stdio: ['ignore', 'pipe', 'pipe']
-    })
-    let stderr = ''
-
-    ffmpeg.stderr.on('data', (data) => {
-      stderr += data.toString()
-    })
-
-    ffmpeg.on('close', (code) => {
-      if (code === 0) {
-        resolve()
-      } else {
-        reject(new Error(`FFmpeg waveform generation failed: ${stderr}`))
-      }
-    })
-
-    ffmpeg.on('error', (err) => {
-      reject(new Error(`Failed to start FFmpeg: ${err.message}`))
-    })
+  await runFfmpeg({
+    args,
+    tag: 'FFMPEG WAVEFORM',
+    idleLimitMs: STILL_TIMEOUT_MS,
+    describeFailure: (_code, summary) => `FFmpeg waveform generation failed: ${summary}`,
+    describeTimeout: () =>
+      `FFmpeg waveform generation did not finish within ${formatTimeLimit(STILL_TIMEOUT_MS)} and was stopped`,
   })
 }

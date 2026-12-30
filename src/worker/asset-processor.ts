@@ -1,24 +1,19 @@
-import { Job } from 'bullmq'
+import { Job, UnrecoverableError } from 'bullmq'
 import { prisma } from '../lib/db'
-import { downloadFile } from '../lib/storage'
+import { stageFileForRead } from '../lib/storage'
 import { ALLOWED_ASSET_TYPES } from '../lib/file-validation'
+import type { AssetProcessingJob } from '../lib/queue'
 import fs from 'fs'
 import path from 'path'
-import { pipeline } from 'stream/promises'
 import { TEMP_DIR, trackJob, untrackJob } from './cleanup'
 import { logError, logMessage } from '../lib/logging'
 
 const DEBUG = process.env.DEBUG_WORKER === 'true'
 
-export interface AssetProcessingJob {
-  assetId: string
-  storagePath: string
-  expectedCategory?: string
-}
-
 /**
  * Process uploaded asset - validate magic bytes
- * Called after TUS upload completes
+ * Called after TUS upload completes.
+ * Content that fails validation fails the job without retries.
  */
 export async function processAsset(job: Job<AssetProcessingJob>) {
   const { assetId, storagePath, expectedCategory } = job.data
@@ -33,24 +28,22 @@ export async function processAsset(job: Job<AssetProcessingJob>) {
 
   trackJob(assetId)
   try {
-    // Download asset to temp location
-    tempFilePath = path.join(TEMP_DIR, `${assetId}-asset`)
-
     if (DEBUG) {
-      logMessage(`[WORKER DEBUG] Downloading asset from: ${storagePath}`)
-      logMessage(`[WORKER DEBUG] Temp file path: ${tempFilePath}`)
+      logMessage(`[WORKER DEBUG] Reading asset from: ${storagePath}`)
     }
 
-    const downloadStream = await downloadFile(storagePath)
-    await pipeline(downloadStream, fs.createWriteStream(tempFilePath))
+    const input = await stageFileForRead(storagePath, path.join(TEMP_DIR, `${assetId}-asset`))
+    // Local storage is read in place; only a staged copy may be deleted afterwards.
+    if (input.temporary) tempFilePath = input.path
+    const filePath = input.path
 
     // Verify file exists and has content
-    const stats = fs.statSync(tempFilePath)
+    const stats = fs.statSync(filePath)
     if (stats.size === 0) {
-      throw new Error('Downloaded file is empty')
+      throw new UnrecoverableError('Asset file is empty')
     }
 
-    logMessage(`[WORKER] Downloaded asset ${assetId}, size: ${(stats.size / 1024 / 1024).toFixed(2)} MB`)
+    logMessage(`[WORKER] Asset ${assetId} size: ${(stats.size / 1024 / 1024).toFixed(2)} MB`)
 
     // Validate magic bytes
     if (DEBUG) {
@@ -58,11 +51,11 @@ export async function processAsset(job: Job<AssetProcessingJob>) {
     }
 
     const { fileTypeFromFile } = await import('file-type')
-    const fileType = await fileTypeFromFile(tempFilePath)
+    const fileType = await fileTypeFromFile(filePath)
 
     if (!fileType) {
       // Some files (like .prproj, .txt) don't have magic bytes
-      logMessage(`[ASSET VALIDATION] Could not detect magic bytes for: ${tempFilePath}`)
+      logMessage(`[ASSET VALIDATION] Could not detect magic bytes for: ${filePath}`)
 
       await prisma.videoAsset.update({
         where: { id: assetId },
@@ -79,11 +72,19 @@ export async function processAsset(job: Job<AssetProcessingJob>) {
     // If expected category is provided, verify the MIME type is compatible with it
     let finalCategory: string
 
-    if (expectedCategory && expectedCategory !== 'other') {
-      // Check if the expected category supports this MIME type
-      const expectedConfig = ALLOWED_ASSET_TYPES[expectedCategory as keyof typeof ALLOWED_ASSET_TYPES]
+    // A category this server does not define is treated as none, and the content decides
+    const expectedConfig =
+      expectedCategory && expectedCategory !== 'other' &&
+      Object.prototype.hasOwnProperty.call(ALLOWED_ASSET_TYPES, expectedCategory)
+        ? ALLOWED_ASSET_TYPES[expectedCategory as keyof typeof ALLOWED_ASSET_TYPES]
+        : undefined
 
-      if (expectedConfig && expectedConfig.mimeTypes.includes(fileType.mime)) {
+    // Illustrator saves .ai as a PDF container
+    const isIllustratorPdf =
+      fileType.mime === 'application/pdf' && path.extname(storagePath).toLowerCase() === '.ai'
+
+    if (expectedCategory && expectedConfig) {
+      if (expectedConfig.mimeTypes.includes(fileType.mime) || (expectedCategory === 'image' && isIllustratorPdf)) {
         // Expected category is valid and compatible - use it (preserve manual selection)
         finalCategory = expectedCategory
         logMessage(`[WORKER] Asset MIME type ${fileType.mime} is compatible with expected category '${expectedCategory}'`)
@@ -98,7 +99,7 @@ export async function processAsset(job: Job<AssetProcessingJob>) {
           }
         })
 
-        throw new Error(`File MIME type '${fileType.mime}' is not compatible with expected category '${expectedCategory}'`)
+        throw new UnrecoverableError(`File MIME type '${fileType.mime}' is not compatible with expected category '${expectedCategory}'`)
       }
     } else {
       // No expected category - auto-detect from MIME type
@@ -121,7 +122,7 @@ export async function processAsset(job: Job<AssetProcessingJob>) {
           }
         })
 
-        throw new Error(`File content does not match any allowed asset type. Detected: ${fileType.mime}`)
+        throw new UnrecoverableError(`File content does not match any allowed asset type. Detected: ${fileType.mime}`)
       }
 
       finalCategory = detectedCategory

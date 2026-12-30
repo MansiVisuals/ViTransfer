@@ -20,6 +20,32 @@ export function untrackJob(id: string) {
 }
 
 /**
+ * Remove temp files that earlier runs for this id left behind (a crash skips
+ * their cleanup). Call right after trackJob: it only acts while the caller is
+ * the sole job tracked for the id, so files of a live run are never touched.
+ */
+export function removeStaleTempFiles(id: string) {
+  if (activeJobs.get(id) !== 1) return
+
+  // Synchronous throughout: no other run can create a file between the check and the removal
+  let stale: string[]
+  try {
+    stale = fs.readdirSync(TEMP_DIR).filter((file) => file.startsWith(`${id}-`))
+  } catch {
+    return
+  }
+
+  for (const file of stale) {
+    try {
+      fs.rmSync(path.join(TEMP_DIR, file), { recursive: true, force: true })
+      logMessage(`Removed stale temp file: ${file}`)
+    } catch (error) {
+      logError(`Failed to remove stale temp file ${file}:`, error)
+    }
+  }
+}
+
+/**
  * Cleanup old temp files to prevent disk space issues
  * Deletes files older than 2 hours that no running job owns
  */

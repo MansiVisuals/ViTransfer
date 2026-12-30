@@ -3,19 +3,28 @@ import fs from 'fs'
 import path from 'path'
 import sharp from 'sharp'
 import { logMessage } from '../lib/logging'
+import { ProcessTimeoutError, formatTimeLimit, watchChildProcess } from '../lib/process-watchdog'
 
 // Cameras embed previews as JPEG or as PPM, which sharp cannot read.
 const READABLE_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.tif', '.tiff', '.webp']
 
+// Extracting or developing one raw takes seconds
+const RAW_DECODE_TIMEOUT_MS = 10 * 60 * 1000
+const STDERR_TAIL_CHARS = 2048
+
 function run(command: string, args: string[]): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn('nice', ['-n', '10', command, ...args])
+    // stdout is never read: left as a pipe it would block the child once full
+    const child = spawn('nice', ['-n', '10', command, ...args], { stdio: ['ignore', 'ignore', 'pipe'] })
+    const watchdog = watchChildProcess(child, RAW_DECODE_TIMEOUT_MS)
     let stderr = ''
 
-    child.stderr.on('data', chunk => { stderr += chunk.toString() })
+    child.stderr.on('data', chunk => { stderr = (stderr + chunk.toString()).slice(-STDERR_TAIL_CHARS) })
     child.on('error', err => reject(new Error(`Failed to spawn ${command}: ${err.message}`)))
     child.on('close', code => {
-      if (code === 0) resolve()
+      if (watchdog.expired()) {
+        reject(new ProcessTimeoutError(`${command} did not finish within ${formatTimeLimit(RAW_DECODE_TIMEOUT_MS)} and was stopped`))
+      } else if (code === 0) resolve()
       else reject(new Error(`${command} exited with code ${code}: ${stderr.trim()}`))
     })
   })
@@ -67,6 +76,7 @@ export async function decodeRawPhoto(rawPath: string, minEdge: number): Promise<
     }
     logMessage(`[WORKER] No usable embedded preview in ${rawName}, developing the raw`)
   } catch (error) {
+    if (error instanceof ProcessTimeoutError) throw error
     logMessage(`[WORKER] Embedded preview extraction failed for ${rawName}, developing the raw: ${error}`)
   }
 

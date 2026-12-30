@@ -6,6 +6,9 @@ import { isSmtpConfigured } from '../lib/settings'
 import { logError, logMessage } from '../lib/logging'
 
 const REDIS_KEY = 'due_date_reminder:last_check'
+// Per-day record of the reminders already delivered, so a retry sends only the rest
+const SENT_KEY_PREFIX = 'due_date_reminder:sent:'
+const SENT_KEY_TTL_SECONDS = 2 * 24 * 60 * 60
 let firstRun = true
 
 export async function processDueDateReminders() {
@@ -28,21 +31,18 @@ export async function processDueDateReminders() {
 
   logMessage('[WORKER] Running daily due date reminder check...')
 
-  const now = new Date()
-  now.setHours(0, 0, 0, 0)
-
-  const tomorrow = new Date(now)
-  tomorrow.setDate(tomorrow.getDate() + 1)
-
-  const nextWeek = new Date(now)
-  nextWeek.setDate(nextWeek.getDate() + 7)
+  // Due dates are stored as noon UTC of the chosen calendar day, so each window is
+  // that calendar day in UTC, counted from today's date in the server timezone.
+  const today = new Date()
+  const calendarDay = (daysAhead: number) =>
+    new Date(Date.UTC(today.getFullYear(), today.getMonth(), today.getDate() + daysAhead))
 
   // Find projects due tomorrow with DAY_BEFORE reminder
   const dayBeforeProjects = await prisma.project.findMany({
     where: {
       dueDate: {
-        gte: tomorrow,
-        lt: new Date(tomorrow.getTime() + 86400000),
+        gte: calendarDay(1),
+        lt: calendarDay(2),
       },
       dueReminder: 'DAY_BEFORE',
       status: { notIn: ['APPROVED', 'ARCHIVED'] },
@@ -54,8 +54,8 @@ export async function processDueDateReminders() {
   const weekBeforeProjects = await prisma.project.findMany({
     where: {
       dueDate: {
-        gte: nextWeek,
-        lt: new Date(nextWeek.getTime() + 86400000),
+        gte: calendarDay(7),
+        lt: calendarDay(8),
       },
       dueReminder: 'WEEK_BEFORE',
       status: { notIn: ['APPROVED', 'ARCHIVED'] },
@@ -76,11 +76,24 @@ export async function processDueDateReminders() {
 
   logMessage(`[WORKER] Found ${allReminders.length} due date reminder(s) to send`)
 
+  const sentKey = `${SENT_KEY_PREFIX}${calendarDay(0).toISOString().slice(0, 10)}`
+  const alreadySent = new Set(await redis.smembers(sentKey))
+  const markSent = async (member: string) => {
+    try {
+      await redis.sadd(sentKey, member)
+      await redis.expire(sentKey, SENT_KEY_TTL_SECONDS)
+    } catch (error) {
+      logError(`[WORKER] Failed to record delivered due date reminder (${member})`, error)
+    }
+  }
+
   let externalFailures = 0
   let emailFailures = 0
 
   // Send external notifications for each reminder
   for (const project of allReminders) {
+    const sentMember = `external:${project.id}`
+    if (alreadySent.has(sentMember)) continue
     try {
       const dueStr = new Date(project.dueDate!).toLocaleDateString()
       await enqueueExternalNotification({
@@ -88,6 +101,7 @@ export async function processDueDateReminders() {
         title: `Deadline Reminder: ${project.title}`,
         body: `"${project.title}" is due ${project.reminderType} (${dueStr})`,
       })
+      await markSent(sentMember)
     } catch (notificationError) {
       externalFailures++
       logError(`[WORKER] Failed to enqueue due date reminder notification (projectId=${project.id})`, notificationError)
@@ -110,24 +124,32 @@ export async function processDueDateReminders() {
         logMessage('[WORKER] No admin emails found — skipping due date reminder emails')
       } else {
         for (const project of allReminders) {
+          const sentMember = `email:${project.id}`
+          if (alreadySent.has(sentMember)) continue
           try {
             const dueStr = new Date(project.dueDate!).toLocaleDateString('en-US', {
               year: 'numeric',
               month: 'long',
               day: 'numeric',
             })
-            await sendDueDateReminderEmail({
+            const result = await sendDueDateReminderEmail({
               adminEmails,
               projectTitle: project.title,
               dueDate: dueStr,
               reminderType: project.reminderType,
             })
+            if (result.success) {
+              await markSent(sentMember)
+            } else {
+              emailFailures++
+              logError(`[WORKER] Due date reminder email not delivered (projectId=${project.id}): ${result.message}`)
+            }
           } catch (emailError) {
             emailFailures++
             logError(`[WORKER] Failed to send due date reminder email (projectId=${project.id})`, emailError)
           }
         }
-        logMessage(`[WORKER] Sent due date reminder emails to ${adminEmails.length} admin(s)`) 
+        logMessage(`[WORKER] Processed due date reminder emails for ${adminEmails.length} admin(s)`)
       }
     }
   } catch (error) {

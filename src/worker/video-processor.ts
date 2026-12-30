@@ -1,4 +1,5 @@
 import { Job } from 'bullmq'
+import { randomBytes } from 'crypto'
 import { VideoProcessingJob } from '../lib/queue'
 import { logMessage } from '../lib/logging'
 import {
@@ -14,7 +15,8 @@ import {
   handleProcessingError,
   debugLog
 } from './video-processor-helpers'
-import { trackJob, untrackJob } from './cleanup'
+import { removeStaleTempFiles, trackJob, untrackJob } from './cleanup'
+import { toJobError } from './job-errors'
 
 export async function processVideo(job: Job<VideoProcessingJob>) {
   const { videoId, originalStoragePath, projectId } = job.data
@@ -26,15 +28,19 @@ export async function processVideo(job: Job<VideoProcessingJob>) {
   debugLog('Job timestamp:', new Date(job.timestamp).toISOString())
 
   const tempFiles: TempFiles = {}
+  // Two jobs for one video can overlap (a reprocess requested between retries),
+  // so every run writes to temp files of its own.
+  const runId = randomBytes(6).toString('hex')
   const processingStart = Date.now()
 
   trackJob(videoId)
+  removeStaleTempFiles(videoId)
   try {
     // May already be PROCESSING from TUS handler
     logMessage(`[WORKER] Setting video ${videoId} to PROCESSING status (if not already)`)
     await updateVideoStatus(videoId, 'PROCESSING', 0)
 
-    const videoInfo = await downloadAndValidateVideo(videoId, originalStoragePath, tempFiles)
+    const videoInfo = await downloadAndValidateVideo(videoId, originalStoragePath, tempFiles, runId)
 
     const settings = await fetchProcessingSettings(projectId, videoId)
 
@@ -47,7 +53,8 @@ export async function processVideo(job: Job<VideoProcessingJob>) {
         projectId,
         videoInfo.path,
         videoInfo.metadata.duration,
-        tempFiles
+        tempFiles,
+        runId
       )
 
       // Finalize without preview path — original file is served directly
@@ -68,7 +75,8 @@ export async function processVideo(job: Job<VideoProcessingJob>) {
         dimensions,
         settings,
         tempFiles,
-        videoInfo.metadata.duration
+        videoInfo.metadata.duration,
+        runId
       )
 
       const thumbnailPath = await processThumbnail(
@@ -76,7 +84,8 @@ export async function processVideo(job: Job<VideoProcessingJob>) {
         projectId,
         videoInfo.path,
         videoInfo.metadata.duration,
-        tempFiles
+        tempFiles,
+        runId
       )
 
       await finalizeVideo(
@@ -93,7 +102,7 @@ export async function processVideo(job: Job<VideoProcessingJob>) {
 
   } catch (error) {
     await handleProcessingError(videoId, error)
-    throw error
+    throw toJobError(error)
 
   } finally {
     untrackJob(videoId)

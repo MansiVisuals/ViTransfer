@@ -1,11 +1,11 @@
-import { Job } from 'bullmq'
+import { Job, UnrecoverableError } from 'bullmq'
 import sharp from 'sharp'
 import { prisma } from '../lib/db'
-import { downloadFile, uploadFile } from '../lib/storage'
+import { stageFileForRead, uploadFile } from '../lib/storage'
 import { generateThumbnail, generateWaveformImage } from '../lib/ffmpeg'
+import { ProcessTimeoutError } from '../lib/process-watchdog'
 import fs from 'fs'
 import path from 'path'
-import { pipeline } from 'stream/promises'
 import { TEMP_DIR, trackJob, untrackJob } from './cleanup'
 import { logError, logMessage } from '../lib/logging'
 import type { ProjectUploadProcessingJob } from '../lib/queue'
@@ -22,7 +22,7 @@ const THUMBNAIL_QUALITY = 75
 async function generateUploadThumbnail(
   uploadId: string,
   projectId: string,
-  tempFilePath: string,
+  filePath: string,
   mimeType: string
 ): Promise<string | null> {
   let frameFilePath: string | undefined
@@ -31,21 +31,26 @@ async function generateUploadThumbnail(
     let thumbnailBuffer: Buffer
 
     if (mimeType.startsWith('image/')) {
-      thumbnailBuffer = await sharp(tempFilePath)
+      thumbnailBuffer = await sharp(filePath)
         .rotate()
         .resize(THUMBNAIL_SIZE, THUMBNAIL_SIZE, { fit: 'inside', withoutEnlargement: true })
         .webp({ quality: THUMBNAIL_QUALITY })
         .toBuffer()
     } else if (mimeType.startsWith('video/')) {
       frameFilePath = path.join(TEMP_DIR, `${uploadId}-frame.jpg`)
-      await generateThumbnail(tempFilePath, frameFilePath, 1)
+      // Clips under a second have no frame at 1s. A file FFmpeg hung on is not tried again.
+      await generateThumbnail(filePath, frameFilePath, 1)
+        .catch((error) => {
+          if (error instanceof ProcessTimeoutError) throw error
+          return generateThumbnail(filePath, frameFilePath!, 0)
+        })
       thumbnailBuffer = await sharp(frameFilePath)
         .resize(THUMBNAIL_SIZE, THUMBNAIL_SIZE, { fit: 'inside', withoutEnlargement: true })
         .webp({ quality: THUMBNAIL_QUALITY })
         .toBuffer()
     } else if (mimeType.startsWith('audio/')) {
       frameFilePath = path.join(TEMP_DIR, `${uploadId}-wave.png`)
-      await generateWaveformImage(tempFilePath, frameFilePath)
+      await generateWaveformImage(filePath, frameFilePath)
       thumbnailBuffer = await sharp(frameFilePath)
         .flatten({ background: '#18181b' })
         .webp({ quality: THUMBNAIL_QUALITY })
@@ -86,24 +91,22 @@ export async function processProjectUpload(job: Job<ProjectUploadProcessingJob>)
 
   trackJob(uploadId)
   try {
-    // Download file to temp location
-    tempFilePath = path.join(TEMP_DIR, `${uploadId}-upload`)
-
     if (DEBUG) {
-      logMessage(`[WORKER DEBUG] Downloading project upload from: ${storagePath}`)
-      logMessage(`[WORKER DEBUG] Temp file path: ${tempFilePath}`)
+      logMessage(`[WORKER DEBUG] Reading project upload from: ${storagePath}`)
     }
 
-    const downloadStream = await downloadFile(storagePath)
-    await pipeline(downloadStream, fs.createWriteStream(tempFilePath))
+    const input = await stageFileForRead(storagePath, path.join(TEMP_DIR, `${uploadId}-upload`))
+    // Local storage is read in place; only a staged copy may be deleted afterwards.
+    if (input.temporary) tempFilePath = input.path
+    const filePath = input.path
 
     // Verify file exists and has content
-    const stats = fs.statSync(tempFilePath)
+    const stats = fs.statSync(filePath)
     if (stats.size === 0) {
-      throw new Error('Downloaded file is empty')
+      throw new UnrecoverableError('Uploaded file is empty')
     }
 
-    logMessage(`[WORKER] Downloaded project upload ${uploadId}, size: ${(stats.size / 1024 / 1024).toFixed(2)} MB`)
+    logMessage(`[WORKER] Project upload ${uploadId} size: ${(stats.size / 1024 / 1024).toFixed(2)} MB`)
 
     // Detect MIME type from file bytes
     if (DEBUG) {
@@ -111,7 +114,7 @@ export async function processProjectUpload(job: Job<ProjectUploadProcessingJob>)
     }
 
     const { fileTypeFromFile } = await import('file-type')
-    const fileType = await fileTypeFromFile(tempFilePath)
+    const fileType = await fileTypeFromFile(filePath)
 
     let detectedMimeType = 'application/octet-stream'
 
@@ -124,7 +127,7 @@ export async function processProjectUpload(job: Job<ProjectUploadProcessingJob>)
     }
 
     // Generate preview thumbnail for image/video uploads (best-effort)
-    const thumbnailPath = await generateUploadThumbnail(uploadId, projectId, tempFilePath, detectedMimeType)
+    const thumbnailPath = await generateUploadThumbnail(uploadId, projectId, filePath, detectedMimeType)
 
     // Update project upload with detected MIME type + thumbnail
     await prisma.projectUpload.update({

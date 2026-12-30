@@ -1,14 +1,6 @@
 import { Queue } from 'bullmq'
 import { getRedisForQueue } from './redis'
 
-// Lazy initialization to prevent connections during build time
-let videoQueueInstance: Queue<VideoProcessingJob> | null = null
-let assetQueueInstance: Queue<AssetProcessingJob> | null = null
-let projectUploadQueueInstance: Queue<ProjectUploadProcessingJob> | null = null
-let externalNotificationQueueInstance: Queue<ExternalNotificationJob> | null = null
-let cleanPreviewQueueInstance: Queue<CleanPreviewJob> | null = null
-let photoQueueInstance: Queue<PhotoProcessingJob> | null = null
-
 export interface VideoProcessingJob {
   videoId: string
   originalStoragePath: string
@@ -36,6 +28,10 @@ export interface ExternalNotificationJob {
   // When set, worker sends only to these destinations (used for tests).
   destinationIds?: string[]
 
+  // Set by the worker before a retry: the destinations that have not received the
+  // notification yet, so one that already has it is not sent it again.
+  retryDestinationIds?: string[]
+
   // Used for subscription matching and logging.
   eventType: string
 
@@ -51,17 +47,21 @@ export interface CleanPreviewJob {
   resolution: string // "720p", "1080p", or "2160p"
 }
 
-export function getVideoQueue(): Queue<VideoProcessingJob> {
+// Queues are created on first use so that nothing connects to Redis during the build
+const queues = new Map<string, Queue>()
+
+function getQueue<T>(name: string, attempts: number = 3): Queue<T> {
   // Don't create queue during build phase
   if (process.env.NEXT_PHASE === 'phase-production-build') {
     throw new Error('Queue not available during build phase')
   }
-  
-  if (!videoQueueInstance) {
-    videoQueueInstance = new Queue<VideoProcessingJob>('video-processing', {
+
+  let queue = queues.get(name)
+  if (!queue) {
+    queue = new Queue(name, {
       connection: getRedisForQueue(),
       defaultJobOptions: {
-        attempts: 3,
+        attempts,
         backoff: {
           type: 'exponential',
           delay: 2000,
@@ -74,145 +74,53 @@ export function getVideoQueue(): Queue<VideoProcessingJob> {
         },
       },
     })
+    queues.set(name, queue)
   }
-  return videoQueueInstance
+  return queue as Queue<T>
+}
+
+export function getVideoQueue(): Queue<VideoProcessingJob> {
+  return getQueue<VideoProcessingJob>('video-processing')
 }
 
 export function getAssetQueue(): Queue<AssetProcessingJob> {
-  // Don't create queue during build phase
-  if (process.env.NEXT_PHASE === 'phase-production-build') {
-    throw new Error('Queue not available during build phase')
-  }
-
-  if (!assetQueueInstance) {
-    assetQueueInstance = new Queue<AssetProcessingJob>('asset-processing', {
-      connection: getRedisForQueue(),
-      defaultJobOptions: {
-        attempts: 3,
-        backoff: {
-          type: 'exponential',
-          delay: 2000,
-        },
-        removeOnComplete: {
-          age: 3600, // keep completed jobs for 1 hour
-        },
-        removeOnFail: {
-          age: 86400, // keep failed jobs for 24 hours
-        },
-      },
-    })
-  }
-  return assetQueueInstance
+  return getQueue<AssetProcessingJob>('asset-processing')
 }
 
 export function getProjectUploadQueue(): Queue<ProjectUploadProcessingJob> {
-  // Don't create queue during build phase
-  if (process.env.NEXT_PHASE === 'phase-production-build') {
-    throw new Error('Queue not available during build phase')
-  }
-
-  if (!projectUploadQueueInstance) {
-    projectUploadQueueInstance = new Queue<ProjectUploadProcessingJob>('project-upload-processing', {
-      connection: getRedisForQueue(),
-      defaultJobOptions: {
-        attempts: 3,
-        backoff: {
-          type: 'exponential',
-          delay: 2000,
-        },
-        removeOnComplete: {
-          age: 3600, // keep completed jobs for 1 hour
-        },
-        removeOnFail: {
-          age: 86400, // keep failed jobs for 24 hours
-        },
-      },
-    })
-  }
-  return projectUploadQueueInstance
+  return getQueue<ProjectUploadProcessingJob>('project-upload-processing')
 }
 
 export function getPhotoQueue(): Queue<PhotoProcessingJob> {
-  // Don't create queue during build phase
-  if (process.env.NEXT_PHASE === 'phase-production-build') {
-    throw new Error('Queue not available during build phase')
-  }
-
-  if (!photoQueueInstance) {
-    photoQueueInstance = new Queue<PhotoProcessingJob>('photo-processing', {
-      connection: getRedisForQueue(),
-      defaultJobOptions: {
-        attempts: 3,
-        backoff: {
-          type: 'exponential',
-          delay: 2000,
-        },
-        removeOnComplete: {
-          age: 3600, // keep completed jobs for 1 hour
-        },
-        removeOnFail: {
-          age: 86400, // keep failed jobs for 24 hours
-        },
-      },
-    })
-  }
-  return photoQueueInstance
+  return getQueue<PhotoProcessingJob>('photo-processing')
 }
 
 export function getExternalNotificationQueue(): Queue<ExternalNotificationJob> {
-  // Don't create queue during build phase
-  if (process.env.NEXT_PHASE === 'phase-production-build') {
-    throw new Error('Queue not available during build phase')
-  }
-
-  if (!externalNotificationQueueInstance) {
-    externalNotificationQueueInstance = new Queue<ExternalNotificationJob>('external-notifications', {
-      connection: getRedisForQueue(),
-      defaultJobOptions: {
-        attempts: 5,
-        backoff: {
-          type: 'exponential',
-          delay: 2000,
-        },
-        removeOnComplete: {
-          age: 3600, // keep completed jobs for 1 hour
-        },
-        removeOnFail: {
-          age: 86400, // keep failed jobs for 24 hours
-        },
-      },
-    })
-  }
-
-  return externalNotificationQueueInstance
+  return getQueue<ExternalNotificationJob>('external-notifications', 5)
 }
 
 export function getCleanPreviewQueue(): Queue<CleanPreviewJob> {
-  // Don't create queue during build phase
-  if (process.env.NEXT_PHASE === 'phase-production-build') {
-    throw new Error('Queue not available during build phase')
-  }
+  return getQueue<CleanPreviewJob>('clean-preview-processing')
+}
 
-  if (!cleanPreviewQueueInstance) {
-    cleanPreviewQueueInstance = new Queue<CleanPreviewJob>('clean-preview-processing', {
-      connection: getRedisForQueue(),
-      defaultJobOptions: {
-        attempts: 3,
-        backoff: {
-          type: 'exponential',
-          delay: 2000,
-        },
-        removeOnComplete: {
-          age: 3600, // keep completed jobs for 1 hour
-        },
-        removeOnFail: {
-          age: 86400, // keep failed jobs for 24 hours
-        },
-      },
-    })
-  }
+/**
+ * Queue the preview without watermark that an approved video is played from.
+ * Only needed when approved playback uses previews and those carry a watermark.
+ * Throws if the job cannot be queued; an approval must not fail on that.
+ */
+export async function queueCleanPreview(
+  project: { id: string; usePreviewForApprovedPlayback: boolean; watermarkEnabled: boolean; previewResolution: string },
+  video: { id: string; originalStoragePath: string }
+): Promise<boolean> {
+  if (!project.usePreviewForApprovedPlayback || !project.watermarkEnabled) return false
 
-  return cleanPreviewQueueInstance
+  await getCleanPreviewQueue().add('generate-clean-preview', {
+    videoId: video.id,
+    projectId: project.id,
+    originalStoragePath: video.originalStoragePath,
+    resolution: project.previewResolution,
+  })
+  return true
 }
 
 // Export for backward compatibility, but use getter in new code

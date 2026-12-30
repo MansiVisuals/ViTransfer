@@ -130,7 +130,7 @@ Projects can hold photo albums alongside videos — useful for stills, BTS shots
 
 Recipients added to projects can use the portal at `/portal` to see all their active projects in one place:
 
-1. The recipient enters their email at `/portal` and receives a magic link — no password needed.
+1. The recipient enters their email at `/portal` and receives a magic link — no password needed. The link is only sent when **App Domain** is set in Admin Settings.
 2. After signing in they see every active project they are assigned to, and can open each share page directly.
 3. Available in English, Dutch, and German.
 

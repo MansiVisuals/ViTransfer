@@ -59,3 +59,9 @@ export function detectAssetCategory(filename: string): string {
 
   return ''
 }
+
+/** Display label for an asset category; an asset without one gets the caller's "other" label. */
+export function formatAssetCategory(category: string | null | undefined, otherLabel: string): string {
+  if (!category) return otherLabel
+  return category.charAt(0).toUpperCase() + category.slice(1)
+}

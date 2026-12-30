@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db'
 import crypto from 'crypto'
-import { rateLimit } from '@/lib/rate-limit'
+import { rateLimitByIp } from '@/lib/rate-limit'
 import { signShareToken } from '@/lib/auth'
 import { getShareTokenTtlSeconds } from '@/lib/settings'
 import { logSecurityEvent } from '@/lib/video-access'
@@ -9,6 +9,7 @@ import { getClientIpAddress } from '@/lib/utils'
 import { trackSharePageAccess, readAnalyticsConsent } from '@/lib/share-access-tracking'
 import jwt from 'jsonwebtoken'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
+import { logError } from '@/lib/logging'
 export const runtime = 'nodejs'
 
 
@@ -27,7 +28,7 @@ export async function POST(
   const messages = await loadLocaleMessages(locale).catch(() => null)
   const shareMessages = messages?.share
   // Rate limiting: Prevent abuse of guest session creation
-  const rateLimitResult = await rateLimit(request, {
+  const rateLimitResult = await rateLimitByIp(request, {
     windowMs: 60 * 1000,
     maxRequests: 20,
     message: shareMessages?.guestTooManyAttempts || 'Too many guest access attempts. Please try again later.'
@@ -43,10 +44,11 @@ export async function POST(
       select: {
         id: true,
         guestMode: true,
+        status: true,
       },
     })
 
-    if (!project) {
+    if (!project || project.status === 'ARCHIVED') {
       return NextResponse.json({ error: shareMessages?.accessDenied || 'Access denied' }, { status: 403 })
     }
 
@@ -91,6 +93,7 @@ export async function POST(
 
     return NextResponse.json({ success: true, shareToken })
   } catch (error) {
+    logError('Error creating guest session:', error)
     return NextResponse.json(
       { error: shareMessages?.unableToProcessRequest || 'Unable to process request' },
       { status: 500 }

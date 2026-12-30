@@ -1,10 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { safeParseBody } from '@/lib/validation'
 import { prisma } from '@/lib/db'
-import { rateLimit } from '@/lib/rate-limit'
+import { rateLimitByIp } from '@/lib/rate-limit'
 import { verifyProjectAccess } from '@/lib/project-access'
-import { getShareContext } from '@/lib/auth'
+import { getVerifiedRecipient } from '@/lib/recipients'
 import { validateAssetFile, sanitizeFilename, isSuspiciousFilename } from '@/lib/file-validation'
 import { deleteFile } from '@/lib/storage'
+import { maxUnfinishedClientUploads } from '@/lib/client-upload-limits'
 import { getRateLimitSettings } from '@/lib/settings'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
@@ -22,7 +24,7 @@ export async function POST(
   const shareMessages = messages?.share || {}
 
   const { uploadRateLimit } = await getRateLimitSettings()
-  const rateLimitResult = await rateLimit(request, {
+  const rateLimitResult = await rateLimitByIp(request, {
     windowMs: 60 * 1000,
     maxRequests: uploadRateLimit,
     message: shareMessages.tooManyRequestsGeneric || 'Too many requests. Please try again later.',
@@ -36,7 +38,6 @@ export async function POST(
       where: { slug: shareToken },
       select: {
         id: true,
-        sharePassword: true,
         authMode: true,
         allowReverseShare: true,
       },
@@ -50,7 +51,7 @@ export async function POST(
       return NextResponse.json({ error: shareMessages.accessDenied || 'Access denied' }, { status: 403 })
     }
 
-    const accessCheck = await verifyProjectAccess(request, project.id, project.sharePassword, project.authMode, {
+    const accessCheck = await verifyProjectAccess(request, project.id, project.authMode, {
       requiredPermission: 'comment',
       allowGuest: false,
     })
@@ -64,28 +65,27 @@ export async function POST(
       return NextResponse.json({ error: shareMessages.unauthorized || 'Unauthorized' }, { status: 403 })
     }
 
-    const body = await request.json()
-    const { fileName, fileSize, authorName, authorEmail } = body
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data ?? {}
+    const { fileName, fileSize, authorName } = body
 
     if (!fileName || typeof fileName !== 'string') {
       return NextResponse.json({ error: 'fileName is required' }, { status: 400 })
     }
 
-    if (!fileSize || typeof fileSize !== 'number' || fileSize <= 0) {
+    if (typeof fileSize !== 'number' || !Number.isSafeInteger(fileSize) || fileSize <= 0) {
       return NextResponse.json({ error: 'Valid fileSize is required' }, { status: 400 })
     }
 
-    // Validate optional submitter fields at the system boundary
+    // Validate the optional submitter name at the system boundary
     if (authorName !== undefined && authorName !== null && (typeof authorName !== 'string' || authorName.length > 100)) {
       return NextResponse.json({ error: 'Invalid author name' }, { status: 400 })
-    }
-    if (authorEmail !== undefined && authorEmail !== null && (typeof authorEmail !== 'string' || authorEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(authorEmail))) {
-      return NextResponse.json({ error: 'Invalid author email' }, { status: 400 })
     }
 
     const settings = await prisma.settings.findUnique({
       where: { id: 'default' },
-      select: { maxUploadSizeGB: true },
+      select: { maxUploadSizeGB: true, maxReverseShareFiles: true },
     })
     const maxBytes = (settings?.maxUploadSizeGB || 1) * 1024 * 1024 * 1024
     if (fileSize > maxBytes) {
@@ -106,27 +106,28 @@ export async function POST(
       return NextResponse.json({ error: assetValidation.error || 'Invalid file type' }, { status: 400 })
     }
 
+    // A session that keeps creating records without finishing the uploads stops here
+    if (!accessCheck.isAdmin) {
+      const unfinishedUploads = await prisma.projectUpload.count({
+        where: { projectId: project.id, uploadedBySessionId: sessionId, uploadCompletedAt: null },
+      })
+      if (unfinishedUploads >= maxUnfinishedClientUploads(settings?.maxReverseShareFiles)) {
+        return NextResponse.json(
+          { error: shareMessages.tooManyUploadsInProgress || 'Too many uploads are still in progress. Wait for them to finish, or try again later.' },
+          { status: 429 }
+        )
+      }
+    }
+
     const finalFileName = assetValidation.sanitizedFilename || sanitizedFileName
     const storagePath = `projects/${project.id}/uploads/${Date.now()}-${finalFileName}`
     const category = assetValidation.detectedCategory || 'other'
 
-    // Resolve uploader identity from OTP-authenticated recipient if not explicitly provided
-    let resolvedName: string | null = authorName || null
-    let resolvedEmail: string | null = authorEmail || null
-
-    if (!resolvedName && !resolvedEmail) {
-      const shareContext = await getShareContext(request)
-      if (shareContext?.recipientId) {
-        const recipient = await prisma.projectRecipient.findUnique({
-          where: { id: shareContext.recipientId },
-          select: { name: true, email: true },
-        })
-        if (recipient) {
-          resolvedName = recipient.name || null
-          resolvedEmail = recipient.email || null
-        }
-      }
-    }
+    // The uploader is the recipient the share token was issued to. Without one,
+    // only a self-declared name is kept; an email is never taken from the request.
+    const tokenRecipient = await getVerifiedRecipient(project.id, accessCheck.shareRecipientId)
+    const resolvedName: string | null = tokenRecipient?.name || authorName || null
+    const resolvedEmail: string | null = tokenRecipient?.email || null
 
     const upload = await prisma.projectUpload.create({
       data: {
@@ -162,7 +163,7 @@ export async function DELETE(
   const messages = await loadLocaleMessages(locale).catch(() => null)
   const shareMessages = messages?.share || {}
 
-  const rateLimitResult = await rateLimit(request, {
+  const rateLimitResult = await rateLimitByIp(request, {
     windowMs: 60 * 1000,
     maxRequests: 30,
     message: shareMessages.tooManyRequestsGeneric || 'Too many requests. Please try again later.',
@@ -176,14 +177,14 @@ export async function DELETE(
 
     const project = await prisma.project.findUnique({
       where: { slug: shareToken },
-      select: { id: true, sharePassword: true, authMode: true, allowReverseShare: true },
+      select: { id: true, authMode: true, allowReverseShare: true },
     })
 
     if (!project || !project.allowReverseShare) {
       return NextResponse.json({ error: shareMessages.accessDenied || 'Access denied' }, { status: 403 })
     }
 
-    const accessCheck = await verifyProjectAccess(request, project.id, project.sharePassword, project.authMode, {
+    const accessCheck = await verifyProjectAccess(request, project.id, project.authMode, {
       requiredPermission: 'comment',
       allowGuest: false,
     })
@@ -198,7 +199,7 @@ export async function DELETE(
     }
 
     const upload = await prisma.projectUpload.findFirst({
-      where: { id: uploadId, projectId: project.id, uploadedBySessionId: sessionId },
+      where: { id: uploadId, projectId: project.id, uploadedBySessionId: sessionId, uploadCompletedAt: null },
       select: { id: true, storagePath: true },
     })
 

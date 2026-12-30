@@ -5,6 +5,7 @@ import { rateLimit } from '@/lib/rate-limit'
 import { getRedis } from '@/lib/redis'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
+import { safeParseBody } from '@/lib/validation'
 
 export const runtime = 'nodejs'
 
@@ -44,8 +45,8 @@ export async function GET(request: NextRequest) {
     }
 
     const { searchParams } = new URL(request.url)
-    const page = parseInt(searchParams.get('page') || '1', 10)
-    const limit = parseInt(searchParams.get('limit') || '50', 10)
+    const page = Math.max(1, parseInt(searchParams.get('page') || '1', 10) || 1)
+    const limit = Math.min(200, Math.max(1, parseInt(searchParams.get('limit') || '50', 10) || 50))
     const type = searchParams.get('type') || undefined
     const severity = searchParams.get('severity') || undefined
     const projectId = searchParams.get('projectId') || undefined
@@ -64,7 +65,7 @@ export async function GET(request: NextRequest) {
     }
     if (projectId) where.projectId = projectId
 
-    const [events, total] = await Promise.all([
+    const [events, total, blockedTotal, stats] = await Promise.all([
       prisma.securityEvent.findMany({
         where,
         orderBy: { createdAt: 'desc' },
@@ -80,15 +81,15 @@ export async function GET(request: NextRequest) {
           }
         }
       }),
-      prisma.securityEvent.count({ where })
+      prisma.securityEvent.count({ where }),
+      prisma.securityEvent.count({ where: { ...where, wasBlocked: true } }),
+      prisma.securityEvent.groupBy({
+        by: ['type'],
+        _count: {
+          id: true
+        }
+      })
     ])
-
-    const stats = await prisma.securityEvent.groupBy({
-      by: ['type'],
-      _count: {
-        id: true
-      }
-    })
 
     return NextResponse.json({
       events,
@@ -98,6 +99,7 @@ export async function GET(request: NextRequest) {
         total,
         pages: Math.ceil(total / limit)
       },
+      blockedTotal,
       stats: stats.map(s => ({
         type: s.type,
         count: s._count.id
@@ -130,10 +132,12 @@ export async function DELETE(request: NextRequest) {
   if (rateLimitResult) return rateLimitResult
 
   try {
-    const body = await request.json()
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data
     const { olderThan } = body // Days (0 = delete all)
 
-    if (olderThan === undefined || olderThan === null || olderThan < 0) {
+    if (typeof olderThan !== 'number' || !Number.isFinite(olderThan) || olderThan < 0) {
       return NextResponse.json(
         { error: securityMessages.olderThanMustBeZeroOrGreater || 'olderThan must be 0 or greater (0 = delete all)' },
         { status: 400 }
@@ -146,9 +150,8 @@ export async function DELETE(request: NextRequest) {
     if (olderThan === 0) {
       result = await prisma.securityEvent.deleteMany({})
 
-      // Also clear the Redis recent events list
-      const redis = getRedis()
-      await redis.del('security:events:recent')
+      // Unused key that upgraded installs can still hold
+      await getRedis().del('security:events:recent')
 
   message = (securityMessages.deletedAllSecurityEvents || 'Deleted all {count} security events').replace('{count}', String(result.count))
     } else {
@@ -162,14 +165,6 @@ export async function DELETE(request: NextRequest) {
           }
         }
       })
-
-      // Trim Redis recent events list to remove stale entries
-      // (Redis list is capped at 1000 entries with auto-trim, so clearing
-      // the whole list is acceptable — new events will repopulate it)
-      if (result.count > 0) {
-        const redis = getRedis()
-        await redis.del('security:events:recent')
-      }
 
   message = (securityMessages.deletedEventsOlderThanDays || 'Deleted {count} events older than {days} days').replace('{count}', String(result.count)).replace('{days}', String(olderThan))
     }

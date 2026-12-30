@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { safeParseBody } from '@/lib/validation'
 import { isS3Mode } from '@/lib/storage'
 import { s3AbortMultipartUpload } from '@/lib/s3-storage'
 import { verifyS3UploadAccess } from '@/lib/s3-upload-auth'
@@ -14,7 +15,9 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const body = await request.json()
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data ?? {}
     const { uploadId, videoId, assetId, projectUploadId, photoId } = body as {
       uploadId: string
       videoId?: string

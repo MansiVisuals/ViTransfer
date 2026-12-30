@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { safeParseBody } from '@/lib/validation'
 import { prisma } from '@/lib/db'
 import { verifyProjectAccess } from '@/lib/project-access'
 import { rateLimit } from '@/lib/rate-limit'
@@ -60,7 +61,9 @@ export async function POST(
   if (rateLimitResult) return rateLimitResult
 
   try {
-    const body = await request.json()
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data ?? {}
     const parsed = downloadZipTokenSchema.safeParse(body)
     if (!parsed.success) {
       return NextResponse.json({ error: parsed.error.issues[0].message }, { status: 400 })
@@ -68,18 +71,19 @@ export async function POST(
 
     const project = await prisma.project.findUnique({
       where: { id: projectId },
-      select: { id: true, sharePassword: true, authMode: true, allowPhotoDownload: true },
+      select: { id: true, authMode: true, allowPhotoDownload: true },
     })
 
     if (!project) {
       return NextResponse.json({ error: photoMessages.projectNotFound || 'Project not found' }, { status: 404 })
     }
 
-    const accessCheck = await verifyProjectAccess(request, project.id, project.sharePassword, project.authMode, {
+    const accessCheck = await verifyProjectAccess(request, project.id, project.authMode, {
       allowGuest: false,
       requiredPermission: 'download',
     })
-    if (!accessCheck.authorized) {
+    const sessionId = accessCheck.shareTokenSessionId
+    if (!accessCheck.authorized || !sessionId) {
       return NextResponse.json({ error: photoMessages.unauthorized || 'Unauthorized' }, { status: 403 })
     }
 
@@ -132,7 +136,6 @@ export async function POST(
     const token = crypto.randomBytes(32).toString('base64url')
 
     const redis = getRedis()
-    const sessionId = accessCheck.shareTokenSessionId || (accessCheck.isAdmin ? `admin:${Date.now()}` : `guest:${Date.now()}`)
     const ipAddress = getClientIpAddress(request)
     const userAgentHash = crypto
       .createHash('sha256')

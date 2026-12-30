@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { safeParseBody } from '@/lib/validation'
 import { prisma } from '@/lib/db'
 import { rateLimit } from '@/lib/rate-limit'
 import { verifyProjectAccess } from '@/lib/project-access'
 import { validateAssetFile, sanitizeFilename, isSuspiciousFilename } from '@/lib/file-validation'
 import { initStorage, deleteFile } from '@/lib/storage'
+import { maxUnfinishedClientUploads } from '@/lib/client-upload-limits'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
 
@@ -57,7 +59,6 @@ export async function POST(
     const accessCheck = await verifyProjectAccess(
       request,
       project.id,
-      project.sharePassword,
       project.authMode,
       {
         requireVideoAccess: true,
@@ -77,21 +78,30 @@ export async function POST(
     }
 
     // Parse JSON body
-    const body = await request.json()
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data ?? {}
     const { fileName, fileSize, category: requestedCategory, authorName, authorEmail } = body
 
     if (!fileName || typeof fileName !== 'string') {
       return NextResponse.json({ error: videosMessages.fileNameRequired || 'fileName is required' }, { status: 400 })
     }
 
-    if (!fileSize || typeof fileSize !== 'number' || fileSize <= 0) {
+    if (typeof fileSize !== 'number' || !Number.isSafeInteger(fileSize) || fileSize <= 0) {
       return NextResponse.json({ error: videosMessages.validFileSizeRequired || 'Valid fileSize is required' }, { status: 400 })
+    }
+
+    if (authorName !== undefined && authorName !== null && (typeof authorName !== 'string' || authorName.length > 100)) {
+      return NextResponse.json({ error: 'Invalid author name' }, { status: 400 })
+    }
+    if (authorEmail !== undefined && authorEmail !== null && (typeof authorEmail !== 'string' || authorEmail.length > 254)) {
+      return NextResponse.json({ error: 'Invalid author email' }, { status: 400 })
     }
 
     // Enforce global maxUploadSizeGB limit
     const settings = await prisma.settings.findUnique({
       where: { id: 'default' },
-      select: { maxUploadSizeGB: true },
+      select: { maxUploadSizeGB: true, maxCommentAttachments: true },
     })
     const maxBytes = (settings?.maxUploadSizeGB || 1) * 1024 * 1024 * 1024
     if (fileSize > maxBytes) {
@@ -121,6 +131,24 @@ export async function POST(
         { error: assetValidation.error || videosMessages.invalidFileType || 'Invalid file type' },
         { status: 400 }
       )
+    }
+
+    // A session that keeps creating records without finishing the uploads stops here
+    if (!accessCheck.isAdmin) {
+      const unfinishedUploads = await prisma.videoAsset.count({
+        where: {
+          videoId,
+          uploadedBy: 'client',
+          uploadedBySessionId: uploaderSessionId,
+          uploadCompletedAt: null,
+        },
+      })
+      if (unfinishedUploads >= maxUnfinishedClientUploads(settings?.maxCommentAttachments)) {
+        return NextResponse.json(
+          { error: messages?.share?.tooManyUploadsInProgress || 'Too many uploads are still in progress. Wait for them to finish, or try again later.' },
+          { status: 429 }
+        )
+      }
     }
 
     // Generate storage path
@@ -199,7 +227,6 @@ export async function GET(
     const accessCheck = await verifyProjectAccess(
       request,
       project.id,
-      project.sharePassword,
       project.authMode,
       { requireVideoAccess: true },
     )
@@ -285,7 +312,6 @@ export async function DELETE(
     const accessCheck = await verifyProjectAccess(
       request,
       project.id,
-      project.sharePassword,
       project.authMode,
       {
         requireVideoAccess: true,

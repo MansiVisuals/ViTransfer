@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db'
 import { verifyProjectAccess } from '@/lib/project-access'
-import { rateLimit } from '@/lib/rate-limit'
+import { rateLimitByIp } from '@/lib/rate-limit'
 import { generateVideoAccessToken } from '@/lib/video-access'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
@@ -23,7 +23,7 @@ export async function POST(
   const { token: slug } = await params
 
   // Rate limit
-  const rateLimitResult = await rateLimit(request, {
+  const rateLimitResult = await rateLimitByIp(request, {
     windowMs: 60 * 1000,
     maxRequests: 5,
     message: shareMessages.tooManyRequestsGeneric || 'Too many download requests. Please slow down.',
@@ -36,11 +36,8 @@ export async function POST(
       where: { slug },
       select: {
         id: true,
-        sharePassword: true,
         authMode: true,
         allowAssetDownload: true,
-        photoOnlyShare: true,
-        title: true,
       },
     })
 
@@ -52,7 +49,6 @@ export async function POST(
     const accessCheck = await verifyProjectAccess(
       request,
       project.id,
-      project.sharePassword,
       project.authMode,
       {
         requireVideoAccess: true,
@@ -74,20 +70,14 @@ export async function POST(
     }
 
 
-    // Find all approved videos with latest version per name
+    // Every approved version of every video
     const approvedVideos = await prisma.video.findMany({
       where: {
         projectId: project.id,
         approved: true,
         status: { in: ['READY', 'PROCESSING'] },
       },
-      select: {
-        id: true,
-        name: true,
-        versionLabel: true,
-        originalFileName: true,
-        originalStoragePath: true,
-      },
+      select: { id: true },
       orderBy: { createdAt: 'desc' },
     })
 
@@ -98,7 +88,10 @@ export async function POST(
       )
     }
 
-    const sessionId = accessCheck.shareTokenSessionId || (accessCheck.isAdmin ? `admin:${Date.now()}` : `guest:${Date.now()}`)
+    const sessionId = accessCheck.shareTokenSessionId
+    if (!sessionId) {
+      return NextResponse.json({ error: shareMessages.accessDenied || 'Access denied' }, { status: 403 })
+    }
 
     const urls = await Promise.all(
       approvedVideos.map(async (video) => {

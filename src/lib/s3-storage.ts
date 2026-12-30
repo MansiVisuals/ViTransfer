@@ -91,7 +91,7 @@ export async function s3UploadFile(
 
   if (Buffer.isBuffer(body)) {
     if (body.length >= MULTIPART_THRESHOLD) {
-      return s3UploadFileMultipart(key, body, contentType, body.length, PART_SIZE)
+      return s3UploadFileMultipart(key, body, contentType, PART_SIZE)
     }
     try {
       await getS3Client().send(
@@ -123,7 +123,7 @@ export async function s3UploadFile(
 
   // Known-large or unknown-size stream → multipart, streaming chunk-by-chunk.
   // No upfront buffering; memory use stays bounded to ~PART_SIZE × concurrency.
-  return s3UploadFileMultipart(key, body, contentType, size ?? 0, PART_SIZE)
+  return s3UploadFileMultipart(key, body, contentType, PART_SIZE)
 }
 
 const SERVER_MULTIPART_CONCURRENCY = (() => {
@@ -136,7 +136,6 @@ async function s3UploadFileMultipart(
   key: string,
   body: Readable | Buffer,
   contentType: string,
-  totalSize: number,
   partSize: number = 25 * 1024 * 1024 // 25MB default (matches presign endpoint)
 ): Promise<void> {
   let uploadId: string | undefined
@@ -162,7 +161,6 @@ async function s3UploadFileMultipart(
     if (Buffer.isBuffer(body)) {
       // Pre-known size — slice into part chunks and parallelise.
       const partCount = Math.ceil(body.length / partSize)
-      let nextPart = 1
       const queue = Array.from({ length: partCount }, (_, i) => i + 1)
 
       const workers = Array.from(
@@ -176,7 +174,6 @@ async function s3UploadFileMultipart(
           }
         }
       )
-      void nextPart
       await Promise.all(workers)
     } else {
       // Stream input — read part-sized chunks sequentially, then dispatch
@@ -186,6 +183,9 @@ async function s3UploadFileMultipart(
       const inFlight = new Set<Promise<void>>()
       let pending: Buffer[] = []
       let pendingSize = 0
+      // A part can fail while nothing is awaiting it, so the failure is kept
+      // here and rethrown instead of being lost with the settled promise.
+      let firstError: unknown
 
       const flushPart = async () => {
         const partBody = pending.length === 1 ? pending[0] : Buffer.concat(pending, pendingSize)
@@ -196,7 +196,10 @@ async function s3UploadFileMultipart(
         while (inFlight.size >= SERVER_MULTIPART_CONCURRENCY) {
           await Promise.race(inFlight)
         }
-        const promise = uploadPart(myPart, partBody).finally(() => inFlight.delete(promise))
+        if (firstError) throw firstError
+        const promise: Promise<void> = uploadPart(myPart, partBody)
+          .catch((error) => { firstError ??= error })
+          .finally(() => inFlight.delete(promise))
         inFlight.add(promise)
       }
 
@@ -212,6 +215,7 @@ async function s3UploadFileMultipart(
         await flushPart()
       }
       await Promise.all(inFlight)
+      if (firstError) throw firstError
     }
 
     // CompleteMultipartUpload requires PartNumber-ordered parts.
@@ -286,6 +290,13 @@ export async function s3FileExists(key: string): Promise<boolean> {
   }
 }
 
+/** Size in bytes of an existing object. */
+export async function s3GetFileSize(key: string): Promise<number> {
+  const res = await getS3Client().send(new HeadObjectCommand({ Bucket: getS3Bucket(), Key: key }))
+  if (typeof res.ContentLength !== 'number') throw new Error(`S3 object size missing for key: ${key}`)
+  return res.ContentLength
+}
+
 // ─── Multipart upload ────────────────────────────────────────────────────────
 
 /** Start a multipart upload and return the UploadId. */
@@ -350,6 +361,8 @@ export async function s3AbortIncompleteMultipartUploadsOlderThan(cutoffDate: Dat
     const listRes = await client.send(
       new ListMultipartUploadsCommand({
         Bucket: bucket,
+        // Only this app's keys: the bucket may be shared
+        Prefix: 'projects/',
         KeyMarker: keyMarker,
         UploadIdMarker: uploadIdMarker,
       })

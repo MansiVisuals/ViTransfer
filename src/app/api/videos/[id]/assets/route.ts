@@ -1,13 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db'
-import { getCurrentUserFromRequest, requireApiAdmin } from '@/lib/auth'
+import { requireApiAdmin } from '@/lib/auth'
 import { rateLimit } from '@/lib/rate-limit'
 import { verifyProjectAccess } from '@/lib/project-access'
-import { validateAssetFile } from '@/lib/file-validation'
+import { ALLOWED_ASSET_TYPES, sanitizeContentType, validateAssetFile } from '@/lib/file-validation'
 import { getRateLimitSettings } from '@/lib/settings'
 import { z } from 'zod'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
+import { safeParseBody } from '@/lib/validation'
 
 export const runtime = 'nodejs'
 
@@ -33,7 +34,6 @@ export async function GET(
   const locale = await getConfiguredLocale().catch(() => 'en')
   const messages = await loadLocaleMessages(locale).catch(() => null)
   const videoMessages = messages?.videos || {}
-  const assetSchema = createAssetSchema(videoMessages)
 
   const { id: videoId } = await params
 
@@ -65,7 +65,7 @@ export async function GET(
     const project = video.project
 
     // SECURITY: Verify user has access to this project (admin OR valid share session)
-    const accessCheck = await verifyProjectAccess(request, project.id, project.sharePassword, project.authMode, {
+    const accessCheck = await verifyProjectAccess(request, project.id, project.authMode, {
         requireVideoAccess: true,
       allowGuest: false,
       requiredPermission: 'download',
@@ -170,42 +170,33 @@ export async function POST(
     // Verify video exists
     const video = await prisma.video.findUnique({
       where: { id: videoId },
-      include: {
-        project: true,
-      },
+      select: { projectId: true },
     })
 
     if (!video) {
   return NextResponse.json({ error: videoMessages.videoNotFoundApi || 'Video not found' }, { status: 404 })
     }
 
-    // Get current user for tracking
-    const currentUser = await getCurrentUserFromRequest(request)
-    if (!currentUser) {
-  return NextResponse.json({ error: videoMessages.unauthorizedApi || 'Unauthorized' }, { status: 401 })
-    }
-
     // Parse request body
-    const body = await request.json()
-  const parsed = assetSchema.safeParse(body)
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const parsed = assetSchema.safeParse(parsedBody.data)
     if (!parsed.success) {
       return NextResponse.json({ error: parsed.error.issues[0].message }, { status: 400 })
     }
     const { fileName, fileSize, category, mimeType } = parsed.data
     const normalizedCategory = category ?? undefined
 
-    // Validate required fields
-    if (!fileName || !fileSize) {
-      return NextResponse.json(
-        { error: videoMessages.fileNameAndFileSizeRequired || 'fileName and fileSize are required' },
-        { status: 400 }
-      )
-    }
-
     // Validate asset file
-    const assetValidation = validateAssetFile(fileName, mimeType || 'application/octet-stream', normalizedCategory)
+    const assetValidation = validateAssetFile(
+      fileName,
+      mimeType || 'application/octet-stream',
+      normalizedCategory,
+      { acceptListedMimeType: true }
+    )
 
-    if (!assetValidation.valid) {
+    const sanitizedFileName = assetValidation.sanitizedFilename
+    if (!assetValidation.valid || !sanitizedFileName) {
       return NextResponse.json(
         { error: assetValidation.error || 'Invalid asset file' },
         { status: 400 }
@@ -214,11 +205,14 @@ export async function POST(
 
     // Create storage path (use sanitized filename from validation)
     const timestamp = Date.now()
-    const sanitizedFileName = assetValidation.sanitizedFilename || fileName.replace(/[^a-zA-Z0-9._-]/g, '_').substring(0, 255)
     const storagePath = `projects/${video.projectId}/videos/assets/${videoId}/asset-${timestamp}-${sanitizedFileName}`
 
-    // Use detected category if not provided
-    const finalCategory = normalizedCategory || assetValidation.detectedCategory || 'other'
+    // A supplied category is kept only if it is one this server defines
+    const suppliedCategory =
+      normalizedCategory && Object.prototype.hasOwnProperty.call(ALLOWED_ASSET_TYPES, normalizedCategory)
+        ? normalizedCategory
+        : undefined
+    const finalCategory = suppliedCategory || assetValidation.detectedCategory || 'other'
 
     // Create database record (TUS will upload the file later)
     const asset = await prisma.videoAsset.create({
@@ -226,11 +220,11 @@ export async function POST(
         videoId,
         fileName: sanitizedFileName,
         fileSize: BigInt(fileSize),
-        fileType: mimeType || 'application/octet-stream',
+        fileType: sanitizeContentType(mimeType),
         storagePath,
         category: finalCategory,
-        uploadedBy: currentUser.id,
-        uploadedByName: currentUser.name || currentUser.email,
+        uploadedBy: authResult.id,
+        uploadedByName: authResult.name || authResult.email,
       },
     })
 

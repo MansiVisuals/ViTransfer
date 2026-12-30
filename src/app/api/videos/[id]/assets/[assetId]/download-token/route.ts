@@ -46,7 +46,6 @@ export async function POST(
     const accessCheck = await verifyProjectAccess(
       request,
       project.id,
-      project.sharePassword,
       project.authMode,
       {
         requireVideoAccess: true,
@@ -55,7 +54,8 @@ export async function POST(
       }
     )
 
-    if (!accessCheck.authorized) {
+    const sessionId = accessCheck.shareTokenSessionId
+    if (!accessCheck.authorized || !sessionId) {
   return NextResponse.json({ error: videoMessages.unauthorizedApi || 'Unauthorized' }, { status: 403 })
     }
 
@@ -78,8 +78,7 @@ export async function POST(
       }
     }
 
-    // Generate video access token (we use video access tokens for assets too); tag admin sessions
-    const sessionId = accessCheck.shareTokenSessionId || (accessCheck.isAdmin ? `admin:${Date.now()}` : `guest:${Date.now()}`)
+    // Generate video access token (we use video access tokens for assets too)
     const token = await generateVideoAccessToken(
       videoId,
       project.id,

@@ -3,15 +3,6 @@ import { getCurrentUserFromRequest, getShareContext } from '@/lib/auth'
 import { prisma } from '@/lib/db'
 import { getClientIpAddress } from '@/lib/utils'
 
-/** Photo-only delivery: the share link serves photo albums only. */
-async function isPhotoOnlyShare(projectId: string): Promise<boolean> {
-  const project = await prisma.project.findUnique({
-    where: { id: projectId },
-    select: { photoOnlyShare: true },
-  })
-  return !!project?.photoOnlyShare
-}
-
 /**
  * What a share link actually carries. The share page and its admin preview both
  * decide what to render from this, so they cannot disagree.
@@ -49,13 +40,12 @@ export async function getShareContents(
  *
  * @param request - Next.js request object
  * @param projectId - Project ID to verify access for
- * @param sharePassword - Project's share password (null if not password-protected)
+ * @param authMode - Project's auth mode; NONE lets a request without a share token through
  * @returns Object with authorization status and user type
  */
 export async function verifyProjectAccess(
   request: NextRequest,
   projectId: string,
-  _sharePassword: string | null,
   authMode: string = 'PASSWORD',
   options?: {
     requiredPermission?: string
@@ -63,6 +53,8 @@ export async function verifyProjectAccess(
     allowGuest?: boolean
     /** Deny the share path entirely on a photo-only project. Set on every video-scoped route. */
     requireVideoAccess?: boolean
+    /** Share context the caller already resolved from this same request (null when it carries none). */
+    shareContext?: Awaited<ReturnType<typeof getShareContext>>
   }
 ): Promise<{
   authorized: boolean
@@ -71,6 +63,8 @@ export async function verifyProjectAccess(
   isGuest?: boolean
   permissions?: string[]
   shareTokenSessionId?: string
+  /** Recipient the share token was issued to (OTP or portal login) */
+  shareRecipientId?: string
   errorResponse?: NextResponse
 }> {
   const allowGuest = options?.allowGuest ?? true
@@ -80,7 +74,9 @@ export async function verifyProjectAccess(
   // Check if user is admin (admins bypass password protection)
   const currentUser = await getCurrentUserFromRequest(request)
   const isAdmin = currentUser?.role === 'ADMIN'
-  const shareContext = await getShareContext(request)
+  const shareContext = options?.shareContext !== undefined
+    ? options.shareContext
+    : await getShareContext(request)
 
   if (isAdmin) {
     return {
@@ -92,9 +88,19 @@ export async function verifyProjectAccess(
     }
   }
 
-  // Before any non-admin path below grants access: a photo-only link carries no
-  // videos, so nothing video-scoped is reachable through it.
-  if (options?.requireVideoAccess && await isPhotoOnlyShare(projectId)) {
+  const project = await prisma.project.findUnique({
+    where: { id: projectId },
+    select: { status: true, guestMode: true, photoOnlyShare: true },
+  })
+
+  // Before any non-admin path below grants access: an archived project is not
+  // shared at all, and a photo-only link carries no videos, so nothing
+  // video-scoped is reachable through it.
+  if (
+    !project ||
+    project.status === 'ARCHIVED' ||
+    (options?.requireVideoAccess && project.photoOnlyShare)
+  ) {
     return {
       authorized: false,
       isAdmin: false,
@@ -104,7 +110,11 @@ export async function verifyProjectAccess(
   }
 
   const isUnauthenticated = authMode === 'NONE'
-  if (isUnauthenticated && !shareContext) {
+  // Guest mode limits a no-auth link to viewing, so a request without a token
+  // gets the guest's rights rather than full ones.
+  const isTokenlessGuest = isUnauthenticated && !shareContext && project.guestMode
+
+  if (isUnauthenticated && !shareContext && !isTokenlessGuest) {
     const sessionId = `none:${projectId}:${getClientIpAddress(request)}`
     return {
       authorized: true,
@@ -116,7 +126,7 @@ export async function verifyProjectAccess(
     }
   }
 
-  if (!shareContext) {
+  if (!shareContext && !isTokenlessGuest) {
     return {
       authorized: false,
       isAdmin: false,
@@ -128,7 +138,7 @@ export async function verifyProjectAccess(
     }
   }
 
-  if (shareContext.projectId !== projectId) {
+  if (shareContext && shareContext.projectId !== projectId) {
     return {
       authorized: false,
       isAdmin: false,
@@ -140,8 +150,10 @@ export async function verifyProjectAccess(
     }
   }
 
-  const isGuest = !!shareContext.guest
-  const permissions = Array.isArray(shareContext.permissions) ? shareContext.permissions : []
+  const isGuest = shareContext ? !!shareContext.guest : true
+  const permissions = shareContext
+    ? (Array.isArray(shareContext.permissions) ? shareContext.permissions : [])
+    : ['view']
 
   if (!allowGuest && isGuest) {
     return {
@@ -195,7 +207,8 @@ export async function verifyProjectAccess(
     isAuthenticated: true,
     isGuest,
     permissions,
-    shareTokenSessionId: shareContext.sessionId,
+    shareTokenSessionId: shareContext ? shareContext.sessionId : `none:${projectId}:${getClientIpAddress(request)}`,
+    shareRecipientId: shareContext?.recipientId,
   }
 }
 
@@ -212,6 +225,7 @@ export async function fetchProjectWithVideos(
         status: 'READY',
       },
       orderBy: { version: 'desc' },
+      select: { id: true, name: true },
     })
 
     const latestVideoIds: string[] = []

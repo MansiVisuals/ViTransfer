@@ -18,21 +18,19 @@ export function anonymizeIp(ip: string): string {
     return ip
   }
 
-  // IPv6: zero out last 80 bits (last 5 groups)
-  // "2001:0db8:85a3:0000:0000:8a2e:0370:7334" → "2001:0db8:85a3:0:0:0:0:0"
-  const groups = ip.split(':')
-  if (groups.length >= 6) {
-    for (let i = 3; i < groups.length; i++) {
-      groups[i] = '0'
-    }
-    return groups.join(':')
-  }
-
   // IPv4-mapped IPv6: "::ffff:192.168.1.42" → "::ffff:192.168.1.0"
-  if (ip.startsWith('::ffff:')) {
-    const ipv4Part = ip.substring(7)
-    return '::ffff:' + anonymizeIp(ipv4Part)
+  if (ip.toLowerCase().startsWith('::ffff:') && ip.includes('.')) {
+    return ip.substring(0, 7) + anonymizeIp(ip.substring(7))
   }
 
-  return ip
+  // IPv6: keep the /48 prefix and zero the last 80 bits, expanding "::" first
+  // "2001:0db8:85a3:0000:0000:8a2e:0370:7334" → "2001:0db8:85a3:0:0:0:0:0"
+  const halves = ip.split('%')[0].split('::')
+  if (halves.length > 2) return ip
+  const head = halves[0] ? halves[0].split(':') : []
+  const tail = halves[1] ? halves[1].split(':') : []
+  const missing = 8 - head.length - tail.length
+  if (halves.length === 2 ? missing < 1 : missing !== 0) return ip
+  const groups = [...head, ...new Array<string>(Math.max(missing, 0)).fill('0'), ...tail]
+  return `${groups.slice(0, 3).join(':')}:0:0:0:0:0`
 }

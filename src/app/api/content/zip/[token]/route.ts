@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db'
 import { lazyDownloadFile, sanitizeFilenameForHeader } from '@/lib/storage'
-import { rateLimit } from '@/lib/rate-limit'
+import { createZipEntryNamer, sanitizeZipEntrySegment } from '@/lib/zip-entries'
+import { rateLimitByIp } from '@/lib/rate-limit'
 import { getRedis, consumeTokenAtomically } from '@/lib/redis'
 import { getClientIpAddress } from '@/lib/utils'
+import { isShareSessionRevoked, isShareAccessRevokedSince } from '@/lib/session-invalidation'
 import { getDownloadLinkSettings } from '@/lib/settings'
 import { logSecurityEvent, trackVideoAccess } from '@/lib/video-access'
 import { ZipArchive } from 'archiver'
@@ -30,7 +32,7 @@ export async function GET(
 
     const { token } = await params
 
-    const rateLimitResult = await rateLimit(request, {
+    const rateLimitResult = await rateLimitByIp(request, {
       windowMs: 60 * 1000,
       maxRequests: 30,
       message: shareMessages.tooManyRequestsGeneric || 'Too many download requests. Please slow down.',
@@ -81,17 +83,43 @@ export async function GET(
       return NextResponse.json({ error: shareMessages.accessDenied || 'Access denied' }, { status: 403 })
     }
 
+    // A link outlives its share session unless revocation is checked here.
+    if (
+      tokenData.isAdmin !== true &&
+      (await isShareSessionRevoked(sessionId) ||
+        await isShareAccessRevokedSince(projectId, tokenData.createdAt))
+    ) {
+      return NextResponse.json({ error: shareMessages.accessDenied || 'Access denied' }, { status: 403 })
+    }
+
     const video = await prisma.video.findUnique({
       where: { id: videoId },
-      include: { project: true },
+      select: {
+        projectId: true,
+        name: true,
+        versionLabel: true,
+        approved: true,
+        originalFileName: true,
+        originalStoragePath: true,
+        project: {
+          select: { status: true, photoOnlyShare: true, allowAssetDownload: true },
+        },
+      },
     })
 
     if (!video || video.projectId !== projectId) {
       return NextResponse.json({ error: shareMessages.accessDenied || 'Access denied' }, { status: 403 })
     }
 
-    // Photo-only delivery: zip links minted before the switch was turned on stop working too
-    if (tokenData.isAdmin !== true && video.project.photoOnlyShare) {
+    // A link outlives the request that minted it, so what allowed it is checked again:
+    // the project is still shared with videos, assets are downloadable and the video is approved.
+    if (
+      tokenData.isAdmin !== true &&
+      (video.project.photoOnlyShare ||
+        video.project.status === 'ARCHIVED' ||
+        !video.project.allowAssetDownload ||
+        !video.approved)
+    ) {
       return NextResponse.json({ error: shareMessages.accessDenied || 'Access denied' }, { status: 403 })
     }
 
@@ -99,7 +127,9 @@ export async function GET(
       where: {
         id: { in: assetIds },
         videoId,
+        uploadCompletedAt: { not: null },
       },
+      select: { fileName: true, storagePath: true },
     })
 
     if (assets.length === 0) {
@@ -120,9 +150,6 @@ export async function GET(
       void trackVideoAccess({
         videoId,
         projectId,
-        sessionId,
-        request,
-        quality: 'assets',
         eventType: 'DOWNLOAD_COMPLETE',
         assetIds: assetIds,
         isAdmin: tokenData.isAdmin === true,
@@ -141,21 +168,16 @@ export async function GET(
       logError('ZIP archive error:', err)
     })
 
-    let appendedCount = 0
+    const uniqueEntryName = createZipEntryNamer()
+
     if (includeVideo && video.originalStoragePath) {
       const ext = video.originalFileName?.match(/\.[^.]+$/)?.[0] || '.mp4'
-      const videoFileName = `${video.name}_${video.versionLabel}${ext}`
-      archive.append(lazyDownloadFile(video.originalStoragePath), { name: videoFileName })
-      appendedCount += 1
+      const videoFileName = sanitizeZipEntrySegment(`${video.name}_${video.versionLabel}${ext}`)
+      archive.append(lazyDownloadFile(video.originalStoragePath), { name: uniqueEntryName(videoFileName) })
     }
 
     for (const asset of assets) {
-      archive.append(lazyDownloadFile(asset.storagePath), { name: asset.fileName })
-      appendedCount += 1
-    }
-
-    if (appendedCount === 0) {
-      return NextResponse.json({ error: shareMessages.noDownloadableAssetsAvailable || 'No downloadable assets available' }, { status: 404 })
+      archive.append(lazyDownloadFile(asset.storagePath), { name: uniqueEntryName(sanitizeZipEntrySegment(asset.fileName)) })
     }
 
     // Finalize archive (must be called before streaming)

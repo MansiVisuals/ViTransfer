@@ -4,9 +4,9 @@ import { requireApiAdmin } from '@/lib/auth'
 import { rateLimit } from '@/lib/rate-limit'
 import { sanitizeText } from '@/lib/security/html-sanitization'
 import { safeParseBody } from '@/lib/validation'
-import { SUPPORTED_LOCALES } from '@/i18n/locale'
-import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
+import { SUPPORTED_LOCALES, getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
+import { z } from 'zod'
 
 
 interface RouteParams {
@@ -18,7 +18,6 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
   const locale = await getConfiguredLocale().catch(() => 'en')
   const messages = await loadLocaleMessages(locale).catch(() => null)
   const clientContactMessages = messages?.clientContacts || {}
-  const clientsMessages = messages?.clients || {}
 
   // 1. AUTHENTICATION
   const authResult = await requireApiAdmin(request)
@@ -98,16 +97,17 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       return NextResponse.json({ error: clientsMessages.clientCompanyNotFound || 'Client company not found' }, { status: 404 })
     }
 
-    const trimmedEmail = email?.trim() || null
-
     // Validate email format if provided
-    if (trimmedEmail && !trimmedEmail.includes('@')) {
+    const trimmedEmail = typeof email === 'string' ? email.trim() || null : null
+    const emailValid = email === undefined || email === null || typeof email === 'string'
+    if (!emailValid || (trimmedEmail && !z.string().email().safeParse(trimmedEmail).success)) {
       return NextResponse.json({ error: clientContactMessages.invalidEmailFormat || 'Invalid email format' }, { status: 400 })
     }
 
     // Validate language if provided
-    const contactLanguage = language?.trim() || null
-    if (contactLanguage && !(SUPPORTED_LOCALES as readonly string[]).includes(contactLanguage)) {
+    const contactLanguage = typeof language === 'string' ? language.trim() || null : null
+    const languageValid = language === undefined || language === null || typeof language === 'string'
+    if (!languageValid || (contactLanguage && !(SUPPORTED_LOCALES as readonly string[]).includes(contactLanguage))) {
       return NextResponse.json({ error: clientContactMessages.unsupportedLanguage || 'Unsupported language' }, { status: 400 })
     }
 

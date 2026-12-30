@@ -8,7 +8,7 @@ import { s3GetPresignedDownloadUrl, s3FileExists } from '@/lib/s3-storage'
 import { getRedis, consumeTokenAtomically } from '@/lib/redis'
 import { getClientIpAddress } from '@/lib/utils'
 import { getDownloadLinkSettings } from '@/lib/settings'
-import { createReadStream, existsSync } from 'fs'
+import fs, { createReadStream } from 'fs'
 import { logError } from '@/lib/logging'
 import crypto from 'crypto'
 
@@ -116,6 +116,8 @@ export async function GET(
         'Content-Disposition': 'inline',
         'Cache-Control': 'private, max-age=300',
         'X-Content-Type-Options': 'nosniff',
+        // Client-supplied content rendered on this origin must not run scripts
+        'Content-Security-Policy': 'sandbox',
       }
       if (!thumb) {
         headers['Content-Length'] = upload.fileSize.toString()
@@ -143,7 +145,8 @@ export async function GET(
 
     const filePath = getFilePath(upload.storagePath)
 
-    if (!existsSync(filePath)) {
+    const stat = await fs.promises.stat(filePath).catch(() => null)
+    if (!stat?.isFile()) {
       return NextResponse.json({ error: 'File not found on disk' }, { status: 404 })
     }
 

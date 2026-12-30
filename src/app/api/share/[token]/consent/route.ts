@@ -1,11 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db'
 import { getShareContext } from '@/lib/auth'
-import { rateLimit } from '@/lib/rate-limit'
-import { getRedis } from '@/lib/redis'
+import { rateLimitByIp } from '@/lib/rate-limit'
 import { getClientIpAddress } from '@/lib/utils'
-import { getClientSessionTimeoutSeconds } from '@/lib/settings'
 import { logError } from '@/lib/logging'
+import { safeParseBody } from '@/lib/validation'
 
 export const runtime = 'nodejs'
 
@@ -13,12 +12,12 @@ export const runtime = 'nodejs'
  * POST /api/share/[token]/consent
  *
  * Records the client's GDPR analytics consent choice.
- * - Accept (analyticsConsent: true): retroactively enriches the SharePageAccess
- *   record with full IP and user agent.
- * - Decline (analyticsConsent: false): stores the declined flag so future
- *   tracking within this session stays anonymized.
+ * - Accept (analyticsConsent: true): retroactively enriches the session's latest
+ *   SharePageAccess record with full IP and user agent.
+ * - Decline (analyticsConsent: false): nothing to update; records written
+ *   without consent are already anonymized.
  *
- * Consent state is stored in Redis keyed by sessionId.
+ * The choice itself travels with later requests in the X-Analytics-Consent header.
  */
 export async function POST(
   request: NextRequest,
@@ -26,7 +25,7 @@ export async function POST(
 ) {
   await params
 
-  const rateLimitResult = await rateLimit(request, {
+  const rateLimitResult = await rateLimitByIp(request, {
     windowMs: 60 * 1000,
     maxRequests: 10,
     message: 'Too many requests.'
@@ -39,31 +38,33 @@ export async function POST(
   }
 
   try {
-    const body = await request.json()
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data
     const analyticsConsent = body.analyticsConsent === true
 
-    const redis = getRedis()
-    const ttlSeconds = await getClientSessionTimeoutSeconds()
-
-    // Store consent in Redis for this session
-    await redis.setex(
-      `analytics_consent:${shareContext.sessionId}`,
-      ttlSeconds,
-      analyticsConsent ? 'true' : 'false'
-    )
-
-    // If accepted, retroactively update existing access records with PII
+    // If accepted, retroactively update the access record with PII
     if (analyticsConsent) {
       const ipAddress = getClientIpAddress(request)
       const userAgent = request.headers.get('user-agent') || null
 
-      await prisma.sharePageAccess.updateMany({
-        where: { sessionId: shareContext.sessionId },
-        data: {
-          ipAddress,
-          userAgent,
-        }
+      // Only this visit's record: a session id can be shared by several visits,
+      // and by several visitors when the link needs no authentication.
+      const latestAccess = await prisma.sharePageAccess.findFirst({
+        where: { projectId: shareContext.projectId, sessionId: shareContext.sessionId },
+        orderBy: { createdAt: 'desc' },
+        select: { id: true },
       })
+
+      if (latestAccess) {
+        await prisma.sharePageAccess.update({
+          where: { id: latestAccess.id },
+          data: {
+            ipAddress,
+            userAgent,
+          }
+        })
+      }
     }
 
     return NextResponse.json({ success: true })

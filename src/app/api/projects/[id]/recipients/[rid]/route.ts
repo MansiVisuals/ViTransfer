@@ -1,12 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireApiAdmin } from '@/lib/auth'
 import { updateRecipient, deleteRecipient } from '@/lib/recipients'
-import { invalidateSessionsByEmail } from '@/lib/session-invalidation'
+import { invalidateSessionsByEmail, invalidateShareTokensByRecipient } from '@/lib/session-invalidation'
 import { rateLimit } from '@/lib/rate-limit'
 import { prisma } from '@/lib/db'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { z } from 'zod'
 import { logError } from '@/lib/logging'
+import { safeParseBody } from '@/lib/validation'
 
 export const runtime = 'nodejs'
 
@@ -18,14 +19,6 @@ const updateRecipientSchema = z.object({
   email: z.string().email('INVALID_EMAIL_FORMAT').nullable().optional(),
   isPrimary: z.boolean().optional(),
   receiveNotifications: z.boolean().optional()
-}).refine(data => {
-  // If email is provided (not null or undefined), validate it
-  if (data.email !== null && data.email !== undefined && data.email !== '') {
-    return data.email.includes('@')
-  }
-  return true
-}, {
-  message: 'INVALID_EMAIL_FORMAT'
 })
 
 export async function PATCH(
@@ -55,10 +48,11 @@ export async function PATCH(
 
   try {
     const { id: projectId, rid: recipientId } = await params
-    const body = await request.json()
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
 
     // Validate input
-    const validation = updateRecipientSchema.safeParse(body)
+    const validation = updateRecipientSchema.safeParse(parsedBody.data)
     if (!validation.success) {
       const message = validation.error.issues[0].message
       const localizedError = message === 'INVALID_EMAIL_FORMAT'
@@ -91,19 +85,13 @@ export async function PATCH(
     if (validation.data.email !== undefined &&
         currentRecipient?.email &&
         currentRecipient.email !== validation.data.email) {
+      await invalidateShareTokensByRecipient(recipientId)
       await invalidateSessionsByEmail(currentRecipient.email)
     }
 
     return NextResponse.json({ recipient })
-  } catch (error: any) {
+  } catch (error) {
     logError('Failed to update recipient:', error)
-
-    if (error.message === 'Recipient not found') {
-      return NextResponse.json(
-        { error: recipientMessages.recipientNotFound || 'Recipient not found' },
-        { status: 404 }
-      )
-    }
 
     return NextResponse.json(
       { error: recipientMessages.failedToUpdateRecipientApi || 'Failed to update recipient' },
@@ -155,7 +143,7 @@ export async function DELETE(
 
     await deleteRecipient(recipientId)
 
-    // Invalidate sessions for the deleted recipient's email
+    await invalidateShareTokensByRecipient(recipientId)
     if (recipientToDelete?.email) {
       await invalidateSessionsByEmail(recipientToDelete.email)
     }
@@ -168,13 +156,6 @@ export async function DELETE(
       return NextResponse.json(
         { error: recipientMessages.recipientNotFound || 'Recipient not found' },
         { status: 404 }
-      )
-    }
-
-    if (error.message === 'Cannot delete the last recipient') {
-      return NextResponse.json(
-        { error: recipientMessages.cannotDeleteLastRecipient || 'Cannot delete the last recipient. At least one recipient is required.' },
-        { status: 400 }
       )
     }
 

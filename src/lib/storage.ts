@@ -104,10 +104,9 @@ export async function uploadFile(
 /**
  * Move a file from a temporary path into final storage.
  *
- * - In FS mode: tries `fs.rename` first (O(1) when on the same filesystem,
- *   typical Docker setup). On `EXDEV` (cross-filesystem mount, e.g. when
- *   STORAGE_ROOT is on a separate volume) falls back to streaming copy +
- *   unlink.
+ * - In FS mode: tries `fs.rename` first, which is O(1) but only works when the
+ *   temp path and STORAGE_ROOT share a filesystem. On `EXDEV` (STORAGE_ROOT on
+ *   its own volume, as in the Docker images) falls back to copy + unlink.
  * - In S3 mode: streams the temp file into the bucket, then deletes the temp.
  *
  * Used by the TUS upload finish handlers. Prefer this over `uploadFile()`,
@@ -160,6 +159,38 @@ export async function downloadFile(filePath: string): Promise<Readable> {
 }
 
 /**
+ * Give a tool that needs a filesystem path (FFmpeg, file-type) access to a stored file.
+ * Local storage is read in place. An S3 object is downloaded to tempPath, which the
+ * caller then owns and must delete; `temporary` tells the two apart.
+ */
+export async function stageFileForRead(
+  filePath: string,
+  tempPath: string
+): Promise<{ path: string; temporary: boolean }> {
+  if (!isS3Mode()) {
+    return { path: validatePath(filePath), temporary: false }
+  }
+
+  try {
+    await pipeline(await s3DownloadFile(filePath), fs.createWriteStream(tempPath))
+  } catch (error) {
+    await fs.promises.unlink(tempPath).catch(() => {})
+    throw error
+  }
+  return { path: tempPath, temporary: true }
+}
+
+/** Read a stored file fully into memory. Only for small files such as branding assets. */
+export async function readFileBuffer(filePath: string): Promise<Buffer> {
+  const stream = await downloadFile(filePath)
+  const chunks: Buffer[] = []
+  for await (const chunk of stream) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+  }
+  return Buffer.concat(chunks)
+}
+
+/**
  * Download stream that opens the file only on first read.
  *
  * ZIP builders append every entry up front but archiver consumes them one at a
@@ -167,19 +198,18 @@ export async function downloadFile(filePath: string): Promise<Readable> {
  * pool caps at 50 — album zips with more photos than that stall before the
  * first byte reaches the client.
  *
- * A file that cannot be opened yields an empty entry: the response headers are
- * already sent by then, so failing hard would truncate the whole archive.
+ * A file that cannot be opened or read to the end yields an empty or short
+ * entry: the response headers are already sent by then, so failing hard would
+ * truncate the whole archive. Local files report a missing path on first read,
+ * not on open, so reading is inside the guard as well.
  */
 export function lazyDownloadFile(filePath: string): Readable {
   async function* read() {
-    let source: Readable
     try {
-      source = await downloadFile(filePath)
+      yield* await downloadFile(filePath)
     } catch (error) {
-      logError(`Error opening ${filePath} for archive:`, error)
-      return
+      logError(`Error reading ${filePath} for archive:`, error)
     }
-    yield* source
   }
   return Readable.from(read(), { objectMode: false })
 }

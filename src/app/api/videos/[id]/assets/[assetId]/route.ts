@@ -4,6 +4,7 @@ import { requireApiAdmin } from '@/lib/auth'
 import { rateLimit } from '@/lib/rate-limit'
 import { getFilePath, deleteFile, sanitizeFilenameForHeader, isS3Mode, createWebReadableStream } from '@/lib/storage'
 import { s3GetPresignedDownloadUrl, s3FileExists } from '@/lib/s3-storage'
+import { sanitizeContentType } from '@/lib/file-validation'
 import { verifyProjectAccess } from '@/lib/project-access'
 import { createReadStream } from 'fs'
 import fs from 'fs'
@@ -59,7 +60,7 @@ export async function GET(
     const project = asset.video.project
 
     // SECURITY: Verify user has access to this project (admin OR valid share session)
-    const accessCheck = await verifyProjectAccess(request, project.id, project.sharePassword, project.authMode, {
+    const accessCheck = await verifyProjectAccess(request, project.id, project.authMode, {
         requireVideoAccess: true,
       allowGuest: false,
       requiredPermission: 'download',
@@ -100,7 +101,7 @@ export async function GET(
         asset.storagePath,
         3600,
         sanitizedFilename,
-        asset.fileType
+        sanitizeContentType(asset.fileType)
       )
       return NextResponse.redirect(presignedUrl, {
         status: 302,
@@ -110,8 +111,8 @@ export async function GET(
 
     // ── Local mode ───────────────────────────────────────────────────────────
     const fullPath = getFilePath(asset.storagePath)
-    const stat = await fs.promises.stat(fullPath)
-    if (!stat.isFile()) {
+    const stat = await fs.promises.stat(fullPath).catch(() => null)
+    if (!stat?.isFile()) {
   return NextResponse.json({ error: videoMessages.fileNotFound || 'File not found' }, { status: 404 })
     }
 
@@ -134,7 +135,7 @@ export async function GET(
       return new NextResponse(readableStream, {
         status: 206,
         headers: {
-          'Content-Type': asset.fileType,
+          'Content-Type': sanitizeContentType(asset.fileType),
           'Content-Disposition': `attachment; filename="${sanitizedFilename}"`,
           'Content-Length': chunkSize.toString(),
           'Content-Range': `bytes ${start}-${end}/${stat.size}`,
@@ -150,7 +151,7 @@ export async function GET(
 
     return new NextResponse(readableStream, {
       headers: {
-        'Content-Type': asset.fileType,
+        'Content-Type': sanitizeContentType(asset.fileType),
         'Content-Disposition': `attachment; filename="${sanitizedFilename}"`,
         'Content-Length': stat.size.toString(),
         'Accept-Ranges': 'bytes',

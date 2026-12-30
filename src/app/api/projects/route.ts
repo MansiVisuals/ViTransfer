@@ -4,7 +4,7 @@ import { generateUniqueSlug } from '@/lib/utils'
 import { requireApiAdmin } from '@/lib/auth'
 import { encrypt } from '@/lib/encryption'
 import { rateLimit } from '@/lib/rate-limit'
-import { createProjectSchema, validateRequest } from '@/lib/validation'
+import { createProjectSchema, validateRequest, safeParseBody } from '@/lib/validation'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
 
@@ -92,14 +92,14 @@ export async function GET(request: NextRequest) {
       },
     })
 
-    const sanitizedProjects = projects.map(({ sharePassword, recipients, ...project }) => ({
+    const sanitizedProjects = projects.map((project) => ({
       ...project,
-      sharePassword: Boolean(sharePassword),
-      recipients,
+      sharePassword: Boolean(project.sharePassword),
     }))
 
     return NextResponse.json({ projects: sanitizedProjects })
   } catch (error) {
+    logError('Error listing projects:', error)
     return NextResponse.json(
       { error: projectMessages.unableToProcessRequest || 'Unable to process request' },
       { status: 500 }
@@ -128,7 +128,9 @@ export async function POST(request: NextRequest) {
   if (rateLimitResult) return rateLimitResult
 
   try {
-    const body = await request.json()
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data
 
     // Validate request body
     const validation = validateRequest(createProjectSchema, body)

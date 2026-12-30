@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireApiAdmin } from '@/lib/auth'
-import { getRateLimitedEntries, clearRateLimitByKey, clearAllRateLimits } from '@/lib/rate-limit'
+import { getRateLimitedEntries, clearRateLimitByKey } from '@/lib/rate-limit'
+import { clearAllRateLimits } from '@/lib/session-invalidation'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
+import { safeParseBody } from '@/lib/validation'
 
 export const runtime = 'nodejs'
 
@@ -57,8 +59,9 @@ export async function DELETE(request: NextRequest) {
   }
 
   try {
-    const body = await request.json()
-    const { key, clearAll } = body
+    const parsed = await safeParseBody(request)
+    if (!parsed.success) return parsed.response
+    const { key, clearAll } = parsed.data ?? {}
 
     // Clear ALL rate limits (nuclear option)
     if (clearAll === true) {
@@ -70,7 +73,7 @@ export async function DELETE(request: NextRequest) {
       })
     }
 
-    if (!key || typeof key !== 'string') {
+    if (!key || typeof key !== 'string' || !key.startsWith('ratelimit:')) {
       return NextResponse.json(
         { error: securityMessages.rateLimitKeyRequired || 'Rate limit key is required' },
         { status: 400 }

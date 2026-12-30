@@ -1,5 +1,5 @@
 import { prisma } from '@/lib/db'
-import { getPrimaryRecipient } from '@/lib/recipients'
+import { getPrimaryRecipient, getVerifiedRecipient } from '@/lib/recipients'
 import { isSmtpConfigured } from '@/lib/settings'
 import { getRedis } from '@/lib/redis'
 import { validateCommentLength, containsSuspiciousPatterns, sanitizeCommentHtml } from '@/lib/security/html-sanitization'
@@ -32,10 +32,7 @@ export async function validateCommentPermissions(params: {
     where: { id: projectId },
     select: {
       id: true,
-      sharePassword: true,
-      authMode: true,
       hideFeedback: true,
-      guestMode: true,
     }
   })
 
@@ -52,15 +49,21 @@ export async function validateCommentPermissions(params: {
 }
 
 /**
- * Resolve comment author information
- * Determines author email and fallback name based on user type
+ * Resolve who a comment is from. Only an admin's request may state the author
+ * email. A client comment gets the recipient its share token was issued to, else
+ * the recipient picked on the share page, else the project's primary recipient.
  */
 export async function resolveCommentAuthor(params: {
   projectId: string
+  isAdmin: boolean
+  /** Email from the request body; used for admins only */
   authorEmail?: string | null | undefined
+  /** Recipient the share token was issued to (OTP or portal login) */
+  tokenRecipientId?: string | null | undefined
+  /** Recipient picked in the share page's name list; self-declared */
   recipientId?: string | null | undefined
-}): Promise<{ authorEmail: string | null; fallbackName: string }> {
-  const { projectId, authorEmail, recipientId } = params
+}): Promise<{ authorEmail: string | null; verifiedName: string | null; fallbackName: string }> {
+  const { projectId, isAdmin, authorEmail, tokenRecipientId, recipientId } = params
 
   const primaryRecipient = await getPrimaryRecipient(projectId)
 
@@ -72,21 +75,30 @@ export async function resolveCommentAuthor(params: {
   // Priority: companyName → primary recipient → 'Client'
   const fallbackName = project?.companyName || primaryRecipient?.name || 'Client'
 
-  let finalAuthorEmail = authorEmail || null
+  const pickedRecipient = await getVerifiedRecipient(projectId, recipientId)
 
-  if (recipientId) {
-    const recipient = await prisma.projectRecipient.findUnique({
-      where: { id: recipientId },
-      select: { email: true, projectId: true }
-    })
-
-    if (recipient && recipient.projectId === projectId) {
-      finalAuthorEmail = recipient.email
+  if (isAdmin) {
+    return {
+      authorEmail: pickedRecipient ? pickedRecipient.email : authorEmail || null,
+      verifiedName: null,
+      fallbackName,
     }
   }
 
-  return { authorEmail: finalAuthorEmail, fallbackName }
+  const tokenRecipient = await getVerifiedRecipient(projectId, tokenRecipientId)
+  if (tokenRecipient) {
+    return { authorEmail: tokenRecipient.email, verifiedName: tokenRecipient.name, fallbackName }
+  }
+
+  return {
+    authorEmail: pickedRecipient ? pickedRecipient.email : primaryRecipient?.email || null,
+    verifiedName: null,
+    fallbackName,
+  }
 }
+
+// Letters, marks and digits of any script, plus the punctuation real names use
+const INVALID_AUTHOR_NAME_CHARS = /[^\p{L}\p{M}\p{N}\s\-_.()'’]/u
 
 /**
  * Sanitize and validate comment content and author name
@@ -123,8 +135,7 @@ export async function sanitizeAndValidateContent(params: {
 
   let sanitizedAuthorName = authorName || null
   if (sanitizedAuthorName) {
-    const invalidChars = sanitizedAuthorName.match(/[^a-zA-Z0-9\s\-_.()]/g)
-    if (invalidChars) {
+    if (INVALID_AUTHOR_NAME_CHARS.test(sanitizedAuthorName)) {
       return {
         valid: false,
         error: 'Invalid characters in name',
@@ -213,7 +224,7 @@ export async function handleCommentNotifications(params: {
 
         try {
           const fps = typeof video?.fps === 'number' && isFinite(video.fps) && video.fps > 0 ? video.fps : 24
-          const seconds = parseFloat(timecodeToSeekSeconds(String(comment?.timecode || ''), fps).toFixed(2))
+          const seconds = parseFloat(timecodeToSeekSeconds(String(comment?.timecode || ''), fps).toFixed(3))
           if (isFinite(seconds) && seconds >= 0) params.set('t', String(seconds))
         } catch {
           // Ignore invalid timecode
@@ -279,7 +290,7 @@ export async function handleCommentNotifications(params: {
       select: { adminNotificationSchedule: true }
     })
 
-    const adminSchedule = settings?.adminNotificationSchedule || 'IMMEDIATE'
+    const adminSchedule = settings?.adminNotificationSchedule || 'HOURLY'
     const clientSchedule = project.clientNotificationSchedule
 
     logMessage(`[COMMENT-NOTIFICATION] Comment type: ${isAdminComment ? 'ADMIN' : 'CLIENT'}, Admin schedule: ${adminSchedule}, Client schedule: ${clientSchedule}`)

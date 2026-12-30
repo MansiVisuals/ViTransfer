@@ -1,12 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db'
-import { getAuthContext } from '@/lib/auth'
-import { rateLimit } from '@/lib/rate-limit'
+import { getAuthContext, getCurrentUserFromRequest } from '@/lib/auth'
+import { rateLimit, rateLimitByIp } from '@/lib/rate-limit'
 import { validateRequest, createCommentSchema, safeParseBody } from '@/lib/validation'
 import { getPrimaryRecipient } from '@/lib/recipients'
 import { verifyProjectAccess } from '@/lib/project-access'
 import { sanitizeComment } from '@/lib/comment-sanitization'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
+import { logError } from '@/lib/logging'
 import {
 
   validateCommentPermissions,
@@ -27,17 +28,19 @@ export async function GET(request: NextRequest) {
   const commentsMessages = messages?.comments || {}
   const shareMessages = messages?.share || {}
 
-  const rateLimitResult = await rateLimit(request, {
-    windowMs: 60 * 1000,
-    maxRequests: 60,
-    message: shareMessages.tooManyRequestsGeneric || 'Too many requests. Please slow down.'
-  }, 'comments-read')
-
-  if (rateLimitResult) {
-    return rateLimitResult
-  }
-
   try {
+    // An admin session keeps its own bucket; every other caller shares one per address.
+    const isAdminCaller = (await getCurrentUserFromRequest(request))?.role === 'ADMIN'
+    const rateLimitResult = await (isAdminCaller ? rateLimit : rateLimitByIp)(request, {
+      windowMs: 60 * 1000,
+      maxRequests: 60,
+      message: shareMessages.tooManyRequestsGeneric || 'Too many requests. Please slow down.'
+    }, 'comments-read')
+
+    if (rateLimitResult) {
+      return rateLimitResult
+    }
+
     const { searchParams } = new URL(request.url)
     const projectId = searchParams.get('projectId') ?? ''
 
@@ -45,7 +48,6 @@ export async function GET(request: NextRequest) {
       where: { id: projectId },
       select: {
         id: true,
-        sharePassword: true,
         authMode: true,
         companyName: true,
         hideFeedback: true,
@@ -67,7 +69,7 @@ export async function GET(request: NextRequest) {
     }
 
     // Verify project access using dual auth pattern
-    const accessCheck = await verifyProjectAccess(request, project.id, project.sharePassword, project.authMode)
+    const accessCheck = await verifyProjectAccess(request, project.id, project.authMode)
 
     if (!accessCheck.authorized) {
       return accessCheck.errorResponse!
@@ -84,50 +86,7 @@ export async function GET(request: NextRequest) {
     // Priority: companyName → primary recipient → 'Client'
     const fallbackName = project.companyName || primaryRecipient?.name || 'Client'
 
-    const assetSelect = {
-      select: {
-        id: true,
-        fileName: true,
-        fileSize: true,
-        fileType: true,
-        category: true,
-        createdAt: true,
-      },
-    }
-
-    // Fetch all comments for the project
-    const allComments = await prisma.comment.findMany({
-      where: {
-        projectId,
-        parentId: null, // Only get top-level comments
-      },
-      include: {
-        user: {
-          select: {
-            id: true,
-            name: true,
-            username: true,
-            email: true,
-          }
-        },
-        assets: assetSelect,
-        replies: {
-          include: {
-            user: {
-              select: {
-                id: true,
-                name: true,
-                username: true,
-                email: true,
-              }
-            },
-            assets: assetSelect,
-          },
-          orderBy: { createdAt: 'asc' }
-        }
-      },
-      orderBy: { createdAt: 'asc' }
-    })
+    const allComments = await fetchProjectComments(projectId)
 
     // Sanitize the response data
     const sanitizedComments = allComments.map((comment: any) =>
@@ -141,6 +100,7 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json(sanitizedComments)
   } catch (error) {
+    logError('Error fetching comments:', error)
     return NextResponse.json({ error: commentsMessages.operationFailed || 'Operation failed' }, { status: 500 })
   }
 }
@@ -151,18 +111,20 @@ export async function POST(request: NextRequest) {
   const commentsMessages = messages?.comments || {}
   const shareMessages = messages?.share || {}
 
-  const rateLimitResult = await rateLimit(request, {
-    windowMs: 60 * 1000,
-    maxRequests: 10,
-    message: commentsMessages.tooManyComments || 'Too many comments. Please slow down.'
-  }, 'comments-create')
-
-  if (rateLimitResult) {
-    return rateLimitResult
-  }
-
   try {
     const authContext = await getAuthContext(request)
+
+    // An admin session keeps its own bucket; every other caller shares one per address,
+    // which several reviewers behind one office address draw on together.
+    const rateLimitResult = await (authContext.isAdmin ? rateLimit : rateLimitByIp)(request, {
+      windowMs: 60 * 1000,
+      maxRequests: authContext.isAdmin ? 10 : 30,
+      message: commentsMessages.tooManyComments || 'Too many comments. Please slow down.'
+    }, 'comments-create')
+
+    if (rateLimitResult) {
+      return rateLimitResult
+    }
 
     const parsed = await safeParseBody(request, { maxBytes: 5_000_000 })
     if (!parsed.success) return parsed.response
@@ -224,9 +186,9 @@ export async function POST(request: NextRequest) {
       where: { id: projectId },
       select: {
         id: true,
-        sharePassword: true,
         authMode: true,
-        photoOnlyShare: true,
+        status: true,
+        restrictCommentsToLatestVersion: true,
       }
     })
 
@@ -238,10 +200,11 @@ export async function POST(request: NextRequest) {
     }
 
     // Verify project access
-    const accessCheck = await verifyProjectAccess(request, project.id, project.sharePassword, project.authMode, {
+    const accessCheck = await verifyProjectAccess(request, project.id, project.authMode, {
       allowGuest: false,
       requiredPermission: 'comment',
       requireVideoAccess: true,
+      shareContext: authContext.shareContext,
     })
 
     if (!accessCheck.authorized) {
@@ -261,15 +224,17 @@ export async function POST(request: NextRequest) {
 
     const { isAdmin, isAuthenticated } = accessCheck
 
-    const { authorEmail: finalAuthorEmail, fallbackName } = await resolveCommentAuthor({
+    const { authorEmail: finalAuthorEmail, verifiedName, fallbackName } = await resolveCommentAuthor({
       projectId,
+      isAdmin,
       authorEmail,
+      tokenRecipientId: accessCheck.shareRecipientId,
       recipientId
     })
 
     const contentValidation = await sanitizeAndValidateContent({
       content,
-      authorName
+      authorName: verifiedName || authorName
     })
 
     if (!contentValidation.valid) {
@@ -281,7 +246,7 @@ export async function POST(request: NextRequest) {
 
     const video = await prisma.video.findUnique({
       where: { id: videoId },
-      select: { id: true, projectId: true, version: true }
+      select: { id: true, projectId: true, name: true, version: true, approved: true }
     })
 
     if (!video || video.projectId !== projectId) {
@@ -291,8 +256,83 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    // If version is omitted, infer from current video record
-    const finalVideoVersion = videoVersion || video.version
+    // The share page closes its comment box under these rules; a client request
+    // that skips the page gets the same answer.
+    if (!isAdmin) {
+      const sharedVersions = await prisma.video.findMany({
+        where: { projectId, name: video.name, status: 'READY' },
+        select: { version: true, approved: true },
+      })
+
+      const closedByApproval =
+        project.status === 'APPROVED' ||
+        project.status === 'SHARE_ONLY' ||
+        video.approved ||
+        sharedVersions.some(v => v.approved)
+
+      if (closedByApproval) {
+        return NextResponse.json(
+          { error: commentsMessages.commentsClosedAfterApproval || 'Comments are closed after approval.' },
+          { status: 403 }
+        )
+      }
+
+      const latestVersion = Math.max(video.version, ...sharedVersions.map(v => v.version))
+      if (project.restrictCommentsToLatestVersion && video.version !== latestVersion) {
+        return NextResponse.json(
+          { error: commentsMessages.latestVersionOnly || 'Comments are only possible on the latest version.' },
+          { status: 403 }
+        )
+      }
+    }
+
+    // A client comment is always filed under the version of its video
+    const finalVideoVersion = isAdmin ? videoVersion || video.version : video.version
+
+    // A reply must belong to this project; replies are one level deep, so a reply
+    // to a reply is attached to the same thread.
+    let finalParentId: string | null = null
+    if (parentId) {
+      const parent = await prisma.comment.findUnique({
+        where: { id: parentId },
+        select: { id: true, projectId: true, parentId: true },
+      })
+
+      if (!parent || parent.projectId !== projectId) {
+        return NextResponse.json(
+          { error: commentsMessages.operationFailed || 'Operation failed' },
+          { status: 400 }
+        )
+      }
+
+      finalParentId = parent.parentId ?? parent.id
+    }
+
+    // Attachments are checked before the comment exists, so a rejected request leaves nothing behind
+    let attachmentIds: string[] = []
+    let attachmentNames: string[] | undefined
+    if (assetIds && assetIds.length > 0) {
+      const assets = await prisma.videoAsset.findMany({
+        where: {
+          id: { in: assetIds },
+          videoId,
+          uploadedBy: 'client',
+          uploadedBySessionId: uploaderSessionId,
+          commentId: null,
+        },
+        select: { id: true, fileName: true },
+      })
+
+      if (assets.length !== new Set(assetIds).size) {
+        return NextResponse.json(
+          { error: commentsMessages.invalidAttachments || 'One or more attachments are invalid or no longer available. Please attach the file again.' },
+          { status: 400 }
+        )
+      }
+
+      attachmentIds = assets.map(a => a.id)
+      attachmentNames = assets.map(a => a.fileName)
+    }
 
     // Create comment
     const comment = await prisma.comment.create({
@@ -306,7 +346,7 @@ export async function POST(request: NextRequest) {
         authorName: contentValidation.sanitizedAuthorName,
         authorEmail: finalAuthorEmail,
         isInternal: isInternal || false,
-        parentId: parentId || null,
+        parentId: finalParentId,
         userId: authContext.user?.id || null,
         annotations: annotations || undefined,
       },
@@ -335,46 +375,18 @@ export async function POST(request: NextRequest) {
       }
     })
 
-    // Link client assets to comment
-    if (assetIds && assetIds.length > 0) {
-      const assets = await prisma.videoAsset.findMany({
-        where: {
-          id: { in: assetIds },
-          videoId,
-          uploadedBy: 'client',
-          uploadedBySessionId: uploaderSessionId,
-          commentId: null,
-        },
-      })
-
-      if (assets.length !== assetIds.length) {
-        return NextResponse.json(
-          { error: commentsMessages.invalidAttachments || 'One or more attachments are invalid or no longer available. Please attach the file again.' },
-          { status: 400 }
-        )
-      }
-
+    if (attachmentIds.length > 0) {
       await prisma.videoAsset.updateMany({
-        where: { id: { in: assets.map(a => a.id) } },
+        where: { id: { in: attachmentIds }, commentId: null },
         data: { commentId: comment.id },
       })
-    }
-
-    // Collect attachment file names for notifications
-    let attachmentNames: string[] | undefined
-    if (assetIds && assetIds.length > 0) {
-      const linkedAssets = await prisma.videoAsset.findMany({
-        where: { commentId: comment.id },
-        select: { fileName: true },
-      })
-      attachmentNames = linkedAssets.map(a => a.fileName)
     }
 
     await handleCommentNotifications({
       comment,
       projectId,
       videoId,
-      parentId,
+      parentId: finalParentId ?? undefined,
       attachmentNames,
     })
 
@@ -386,6 +398,7 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json(sanitizedComments)
   } catch (error) {
+    logError('Error creating comment:', error)
     return NextResponse.json({ error: commentsMessages.operationFailed || 'Operation failed' }, { status: 500 })
   }
 }

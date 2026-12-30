@@ -6,6 +6,7 @@ import { logSecurityEvent } from '@/lib/video-access'
 import { getClientIpAddress } from '@/lib/utils'
 import { getMaxAuthAttempts } from '@/lib/settings'
 import { getRedis } from '@/lib/redis'
+import { consumeAttemptSlot, releaseAttemptSlot } from '@/lib/rate-limit'
 import { signShareToken } from '@/lib/auth'
 import { getShareTokenTtlSeconds } from '@/lib/settings'
 import { trackSharePageAccess, readAnalyticsConsent } from '@/lib/share-access-tracking'
@@ -21,7 +22,6 @@ export const runtime = 'nodejs'
 
 
 const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000
-const RATE_LIMIT_TTL_SECONDS = Math.ceil(RATE_LIMIT_WINDOW_MS / 1000)
 // Global (all-IP) cap — the per-IP lockout is bypassable by rotating IPs.
 const GLOBAL_MAX_FAILED_ATTEMPTS = 50
 
@@ -75,32 +75,6 @@ async function getActiveLockout(
   return null
 }
 
-async function registerFailedAttempt(
-  redis: ReturnType<typeof getRedis>,
-  key: string,
-  now: number,
-  maxAttempts: number
-): Promise<number> {
-  const existing = await redis.get(key)
-  let count = 1
-  let firstAttempt = now
-  if (existing) {
-    const prev = JSON.parse(existing) as FailedAttemptEntry
-    if (now - prev.firstAttempt <= RATE_LIMIT_WINDOW_MS) {
-      count = prev.count + 1
-      firstAttempt = prev.firstAttempt
-    }
-  }
-  const entry: FailedAttemptEntry = {
-    count,
-    firstAttempt,
-    lastAttempt: now,
-    lockoutUntil: count >= maxAttempts ? now + RATE_LIMIT_WINDOW_MS : undefined,
-  }
-  await redis.setex(key, RATE_LIMIT_TTL_SECONDS, JSON.stringify(entry))
-  return count
-}
-
 export async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ token: string }> }
@@ -123,25 +97,29 @@ export async function POST(
       (await getActiveLockout(redis, rateLimitKey, now)) ||
       (await getActiveLockout(redis, globalRateLimitKey, now))
 
-    if (activeLockout) {
+    const lockedOutResponse = async (lockout: { retryAfter: number; count: number }) => {
       await logSecurityEvent({
         type: 'PASSWORD_RATE_LIMIT_HIT',
         severity: 'WARNING',
         ipAddress: getClientIpAddress(request),
         details: {
           shareToken: token,
-          failedAttempts: activeLockout.count,
-          retryAfter: activeLockout.retryAfter,
+          failedAttempts: lockout.count,
+          retryAfter: lockout.retryAfter,
         },
         wasBlocked: true,
       })
 
       return NextResponse.json(
-        { error: shareMessages?.tooManyPasswordAttempts || 'Too many failed password attempts. Please try again later.', retryAfter: activeLockout.retryAfter },
-        { status: 429, headers: { 'Retry-After': String(activeLockout.retryAfter) } }
+        { error: shareMessages?.tooManyPasswordAttempts || 'Too many failed password attempts. Please try again later.', retryAfter: lockout.retryAfter },
+        { status: 429, headers: { 'Retry-After': String(lockout.retryAfter) } }
       )
     }
-    
+
+    if (activeLockout) {
+      return lockedOutResponse(activeLockout)
+    }
+
     const parsed = await safeParseBody(request)
     if (!parsed.success) return parsed.response
     const { password } = parsed.data
@@ -156,15 +134,35 @@ export async function POST(
         id: true,
         title: true,
         sharePassword: true,
+        authMode: true,
+        status: true,
       },
     })
 
-    if (!project) {
+    if (!project || project.status === 'ARCHIVED') {
+      return NextResponse.json({ error: shareMessages?.accessDenied || 'Access denied' }, { status: 403 })
+    }
+
+    // A stored password must not grant access once the project no longer uses password auth.
+    const authMode = project.authMode || 'PASSWORD'
+    if (authMode !== 'PASSWORD' && authMode !== 'BOTH') {
       return NextResponse.json({ error: shareMessages?.accessDenied || 'Access denied' }, { status: 403 })
     }
 
     if (!project.sharePassword) {
-      return NextResponse.json({ success: true })
+      return NextResponse.json({ error: shareMessages?.accessDenied || 'Access denied' }, { status: 403 })
+    }
+
+    // Each attempt takes its slot before the password is compared, so concurrent
+    // requests cannot all be checked against one remaining attempt.
+    const attempt = await consumeAttemptSlot(rateLimitKey, MAX_FAILED_ATTEMPTS, RATE_LIMIT_WINDOW_MS)
+    if (!attempt.granted) {
+      return lockedOutResponse(attempt)
+    }
+    const globalAttempt = await consumeAttemptSlot(globalRateLimitKey, GLOBAL_MAX_FAILED_ATTEMPTS, RATE_LIMIT_WINDOW_MS)
+    if (!globalAttempt.granted) {
+      await releaseAttemptSlot(rateLimitKey, MAX_FAILED_ATTEMPTS, RATE_LIMIT_WINDOW_MS)
+      return lockedOutResponse(globalAttempt)
     }
 
     let isValid = false
@@ -177,8 +175,8 @@ export async function POST(
     }
 
     if (!isValid) {
-      const count = await registerFailedAttempt(redis, rateLimitKey, now, MAX_FAILED_ATTEMPTS)
-      const globalCount = await registerFailedAttempt(redis, globalRateLimitKey, now, GLOBAL_MAX_FAILED_ATTEMPTS)
+      const count = attempt.count
+      const globalCount = globalAttempt.count
       const lockedOut = count >= MAX_FAILED_ATTEMPTS || globalCount >= GLOBAL_MAX_FAILED_ATTEMPTS
 
       const ipAddress = getClientIpAddress(request)
@@ -242,7 +240,9 @@ export async function POST(
       return NextResponse.json({ error: shareMessages?.accessDenied || 'Access denied' }, { status: 403 })
     }
 
+    // Only failures count: the caller's own counter is cleared and the shared one gets its slot back.
     await redis.del(rateLimitKey)
+    await releaseAttemptSlot(globalRateLimitKey, GLOBAL_MAX_FAILED_ATTEMPTS, RATE_LIMIT_WINDOW_MS)
 
     const shareTokenTtl = await getShareTokenTtlSeconds()
     const shareToken = signShareToken({

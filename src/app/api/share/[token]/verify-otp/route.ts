@@ -6,6 +6,7 @@ import { logSecurityEvent } from '@/lib/video-access'
 import { getClientIpAddress } from '@/lib/utils'
 import { getMaxAuthAttempts } from '@/lib/settings'
 import { getRedis } from '@/lib/redis'
+import { rateLimitByIp, consumeAttemptSlot } from '@/lib/rate-limit'
 import { signShareToken, verifyShareToken } from '@/lib/auth'
 import { getShareTokenTtlSeconds } from '@/lib/settings'
 import { trackSharePageAccess, readAnalyticsConsent } from '@/lib/share-access-tracking'
@@ -44,6 +45,14 @@ export async function POST(
   const notificationsText = messages?.notificationsText || {}
 
     const { token } = await params
+
+    const ipRateLimitResult = await rateLimitByIp(request, {
+      windowMs: RATE_LIMIT_WINDOW_MS,
+      maxRequests: 30,
+      message: shareMessages.tooManyRequests || 'Too many requests. Please try again later.'
+    }, 'share-verify-otp-ip')
+    if (ipRateLimitResult) return ipRateLimitResult
+
     const parsed = await safeParseBody(request)
     if (!parsed.success) return parsed.response
     const { email, code } = parsed.data
@@ -89,33 +98,33 @@ export async function POST(
     const redisClient = getRedis()
     const rateLimitKey = getIdentifier(request, token, email.toLowerCase().trim())
 
+    const lockedOutResponse = async (lockout: { retryAfter: number; count: number }) => {
+      await logSecurityEvent({
+        type: 'OTP_RATE_LIMIT_HIT',
+        severity: 'WARNING',
+        ipAddress: getClientIpAddress(request),
+        details: {
+          shareToken: token,
+          email,
+          failedAttempts: lockout.count,
+          retryAfter: lockout.retryAfter,
+        },
+        wasBlocked: true,
+      })
+
+      return NextResponse.json(
+        { error: shareMessages.tooManyFailedAttempts || 'Too many failed attempts. Please try again later.', retryAfter: lockout.retryAfter },
+        { status: 429, headers: { 'Retry-After': String(lockout.retryAfter) } }
+      )
+    }
+
     const lockoutData = await redisClient.get(rateLimitKey)
     if (lockoutData) {
       const { count, lockoutUntil } = JSON.parse(lockoutData)
       const now = Date.now()
 
       if (lockoutUntil && lockoutUntil > now) {
-        const retryAfter = Math.ceil((lockoutUntil - now) / 1000)
-
-        const ipAddress = getClientIpAddress(request)
-
-        await logSecurityEvent({
-          type: 'OTP_RATE_LIMIT_HIT',
-          severity: 'WARNING',
-          ipAddress,
-          details: {
-            shareToken: token,
-            email,
-            failedAttempts: count,
-            retryAfter,
-          },
-          wasBlocked: true,
-        })
-
-        return NextResponse.json(
-          { error: shareMessages.tooManyFailedAttempts || 'Too many failed attempts. Please try again later.', retryAfter },
-          { status: 429, headers: { 'Retry-After': String(retryAfter) } }
-        )
+        return lockedOutResponse({ retryAfter: Math.ceil((lockoutUntil - now) / 1000), count })
       }
     }
 
@@ -125,10 +134,11 @@ export async function POST(
         id: true,
         title: true,
         authMode: true,
+        status: true,
       },
     })
 
-    if (!project) {
+    if (!project || project.status === 'ARCHIVED') {
       return NextResponse.json(
   { error: shareMessages.accessDenied || 'Access denied' },
         { status: 403 }
@@ -142,6 +152,13 @@ export async function POST(
       )
     }
 
+    // Each attempt takes its slot before the code is checked, so concurrent
+    // requests cannot all be checked against one remaining attempt.
+    const attempt = await consumeAttemptSlot(rateLimitKey, MAX_FAILED_ATTEMPTS, RATE_LIMIT_WINDOW_MS)
+    if (!attempt.granted) {
+      return lockedOutResponse(attempt)
+    }
+
     // Verify OTP directly — no recipient pre-check.
     // verifyOTP looks up (projectId, emailHash) in Redis; if the email isn't a recipient,
     // no OTP entry exists and verifyOTP returns the same generic 'Invalid or expired code'
@@ -150,32 +167,7 @@ export async function POST(
     const result = await verifyOTP(email, project.id, code)
 
     if (!result.success) {
-      const now = Date.now()
-      const existingData = await redisClient.get(rateLimitKey)
-
-      let count = 1
-      let firstAttempt = now
-
-      if (existingData) {
-        const parsed = JSON.parse(existingData)
-        if (now - parsed.firstAttempt > RATE_LIMIT_WINDOW_MS) {
-          count = 1
-          firstAttempt = now
-        } else {
-          count = parsed.count + 1
-          firstAttempt = parsed.firstAttempt
-        }
-      }
-
-      const rateLimitEntry = {
-        count,
-        firstAttempt,
-        lastAttempt: now,
-        lockoutUntil: count >= MAX_FAILED_ATTEMPTS ? now + RATE_LIMIT_WINDOW_MS : undefined
-      }
-
-      const ttlSeconds = Math.ceil(RATE_LIMIT_WINDOW_MS / 1000)
-      await redisClient.setex(rateLimitKey, ttlSeconds, JSON.stringify(rateLimitEntry))
+      const count = attempt.count
 
       const ipAddress = getClientIpAddress(request)
       await logSecurityEvent({

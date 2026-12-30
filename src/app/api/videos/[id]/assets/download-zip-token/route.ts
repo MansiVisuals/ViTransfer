@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { safeParseBody } from '@/lib/validation'
 import { prisma } from '@/lib/db'
 import { verifyProjectAccess } from '@/lib/project-access'
 import { rateLimit } from '@/lib/rate-limit'
@@ -42,7 +43,9 @@ export async function POST(
 
   try {
     // Parse request body for selected asset IDs
-    const body = await request.json()
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data ?? {}
     const parsed = downloadZipTokenSchema.safeParse(body)
     if (!parsed.success) {
       return NextResponse.json({ error: parsed.error.issues[0].message }, { status: 400 })
@@ -65,7 +68,6 @@ export async function POST(
     const accessCheck = await verifyProjectAccess(
       request,
       project.id,
-      project.sharePassword,
       project.authMode,
       {
         requireVideoAccess: true,
@@ -74,7 +76,8 @@ export async function POST(
       }
     )
 
-    if (!accessCheck.authorized) {
+    const sessionId = accessCheck.shareTokenSessionId
+    if (!accessCheck.authorized || !sessionId) {
   return NextResponse.json({ error: videoMessages.unauthorizedApi || 'Unauthorized' }, { status: 403 })
     }
 
@@ -116,9 +119,8 @@ export async function POST(
     // Generate secure token
     const token = crypto.randomBytes(32).toString('base64url')
 
-    // Store token in Redis with asset IDs and metadata (15 minute TTL)
+    // Store token in Redis with asset IDs and metadata
     const redis = getRedis()
-    const sessionId = accessCheck.shareTokenSessionId || (accessCheck.isAdmin ? `admin:${Date.now()}` : `guest:${Date.now()}`)
     const ipAddress = getClientIpAddress(request)
     const userAgentHash = crypto
       .createHash('sha256')

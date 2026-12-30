@@ -48,6 +48,26 @@ export async function POST(request: NextRequest) {
       }
     })
 
+    const companyIds = new Map<string, string>()
+    for (const company of await prisma.clientCompany.findMany({ select: { id: true, name: true } })) {
+      companyIds.set(company.name, company.id)
+    }
+
+    // Contacts already in each company, loaded once per company and kept current as rows are created
+    const contactsByCompany = new Map<string, { names: Set<string>; emails: Set<string> }>()
+    const getCompanyContacts = async (companyId: string) => {
+      let known = contactsByCompany.get(companyId)
+      if (!known) {
+        const contacts = await prisma.clientContact.findMany({ where: { companyId }, select: { name: true, email: true } })
+        known = {
+          names: new Set(contacts.map(c => c.name)),
+          emails: new Set(contacts.flatMap(c => (c.email ? [c.email] : []))),
+        }
+        contactsByCompany.set(companyId, known)
+      }
+      return known
+    }
+
     for (const project of projects) {
       // Determine company name from project.companyName or primary recipient
       let companyName = project.companyName?.trim()
@@ -66,40 +86,38 @@ export async function POST(request: NextRequest) {
       }
 
       // Find or create company atomically (avoids race on concurrent backfill runs)
-      const before = await prisma.clientCompany.findUnique({
-        where: { name: companyName },
-        select: { id: true }
-      })
-      const company = await prisma.clientCompany.upsert({
-        where: { name: companyName },
-        create: { name: companyName },
-        update: {}
-      })
-      if (!before) stats.companiesCreated++
+      let companyId = companyIds.get(companyName)
+      if (!companyId) {
+        const company = await prisma.clientCompany.upsert({
+          where: { name: companyName },
+          create: { name: companyName },
+          update: {}
+        })
+        companyId = company.id
+        companyIds.set(companyName, companyId)
+        stats.companiesCreated++
+      }
 
       // Create contacts from recipients
+      const knownContacts = await getCompanyContacts(companyId)
       for (const recipient of project.recipients) {
         if (!recipient.name && !recipient.email) continue
 
         // Check if contact already exists in this company
-        const existingContact = await prisma.clientContact.findFirst({
-          where: {
-            companyId: company.id,
-            OR: [
-              recipient.email ? { email: recipient.email } : {},
-              recipient.name ? { name: recipient.name } : {}
-            ].filter(c => Object.keys(c).length > 0)
-          }
-        })
+        const contactExists =
+          (!!recipient.email && knownContacts.emails.has(recipient.email)) ||
+          (!!recipient.name && knownContacts.names.has(recipient.name))
 
-        if (!existingContact && recipient.name) {
+        if (!contactExists && recipient.name) {
           await prisma.clientContact.create({
             data: {
-              companyId: company.id,
+              companyId,
               name: recipient.name,
               email: recipient.email
             }
           })
+          knownContacts.names.add(recipient.name)
+          if (recipient.email) knownContacts.emails.add(recipient.email)
           stats.contactsCreated++
         }
       }
@@ -108,7 +126,7 @@ export async function POST(request: NextRequest) {
       if (!project.clientCompanyId) {
         await prisma.project.update({
           where: { id: project.id },
-          data: { clientCompanyId: company.id }
+          data: { clientCompanyId: companyId }
         })
         stats.projectsLinked++
       }

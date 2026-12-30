@@ -36,60 +36,50 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ companies: [], contacts: [] })
     }
 
-    const results: {
-      companies: Array<{ id: string; name: string; contactCount: number }>
-      contacts: Array<{ id: string; name: string; email: string | null; companyId: string; companyName: string }>
-    } = {
-      companies: [],
-      contacts: []
-    }
+    const [companies, contacts] = await Promise.all([
+      type === 'all' || type === 'company'
+        ? prisma.clientCompany.findMany({
+            where: {
+              name: { contains: query, mode: 'insensitive' }
+            },
+            include: {
+              _count: { select: { contacts: true } }
+            },
+            take: 10,
+            orderBy: { name: 'asc' }
+          })
+        : [],
+      type === 'all' || type === 'contact'
+        ? prisma.clientContact.findMany({
+            where: {
+              OR: [
+                { name: { contains: query, mode: 'insensitive' } },
+                { email: { contains: query, mode: 'insensitive' } }
+              ]
+            },
+            include: {
+              company: true
+            },
+            take: 10,
+            orderBy: { name: 'asc' }
+          })
+        : [],
+    ])
 
-    // Search companies
-    if (type === 'all' || type === 'company') {
-      const companies = await prisma.clientCompany.findMany({
-        where: {
-          name: { contains: query, mode: 'insensitive' }
-        },
-        include: {
-          _count: { select: { contacts: true } }
-        },
-        take: 10,
-        orderBy: { name: 'asc' }
-      })
-
-      results.companies = companies.map(c => ({
+    return NextResponse.json({
+      companies: companies.map(c => ({
         id: c.id,
         name: c.name,
         contactCount: c._count.contacts
-      }))
-    }
-
-    // Search contacts
-    if (type === 'all' || type === 'contact') {
-      const contacts = await prisma.clientContact.findMany({
-        where: {
-          OR: [
-            { name: { contains: query, mode: 'insensitive' } },
-            { email: { contains: query, mode: 'insensitive' } }
-          ]
-        },
-        include: {
-          company: true
-        },
-        take: 10,
-        orderBy: { name: 'asc' }
-      })
-
-      results.contacts = contacts.map(c => ({
+      })),
+      contacts: contacts.map(c => ({
         id: c.id,
         name: c.name,
         email: c.email,
         companyId: c.companyId,
         companyName: c.company.name
       }))
-    }
-
-    return NextResponse.json(results)
+    })
   } catch (error) {
     logError('Failed to search clients:', error)
     return NextResponse.json({ error: clientsMessages.failedToSearchClients || 'Failed to search clients' }, { status: 500 })

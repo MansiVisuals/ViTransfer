@@ -1,10 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db'
 import { requireApiAdmin } from '@/lib/auth'
-import { invalidateBlocklistCache } from '@/lib/video-access'
+import { invalidateBlocklistCache, normalizeIpAddress } from '@/lib/video-access'
 import { rateLimit } from '@/lib/rate-limit'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
+import { safeParseBody } from '@/lib/validation'
 
 export const runtime = 'nodejs'
 
@@ -75,18 +76,21 @@ export async function POST(request: NextRequest) {
   if (rateLimitResult) return rateLimitResult
 
   try {
-    const body = await request.json()
-    const { ipAddress, reason } = body
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data
+    const { ipAddress: rawIpAddress, reason } = body
 
-    if (!ipAddress || typeof ipAddress !== 'string') {
+    if (!rawIpAddress || typeof rawIpAddress !== 'string') {
       return NextResponse.json(
         { error: settingsMessages.ipAddressRequired || 'IP address is required' },
         { status: 400 }
       )
     }
 
-    const ipPattern = /^(\d{1,3}\.){3}\d{1,3}$|^([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}$/
-    if (!ipPattern.test(ipAddress)) {
+    // Stored in canonical form so every spelling of one address is the same entry
+    const ipAddress = normalizeIpAddress(rawIpAddress)
+    if (!ipAddress) {
       return NextResponse.json(
         { error: settingsMessages.invalidIpAddressFormat || 'Invalid IP address format' },
         { status: 400 }
@@ -151,7 +155,9 @@ export async function DELETE(request: NextRequest) {
   if (rateLimitResult) return rateLimitResult
 
   try {
-    const body = await request.json()
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data
     const { id } = body
 
     if (!id || typeof id !== 'string') {

@@ -1,14 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db'
-import { getCurrentUserFromRequest, requireApiAdmin } from '@/lib/auth'
+import { requireApiAdmin } from '@/lib/auth'
 import { rateLimit } from '@/lib/rate-limit'
 import { verifyProjectAccess } from '@/lib/project-access'
-import { validatePhotoFile } from '@/lib/file-validation'
+import { sanitizeContentType, validatePhotoFile } from '@/lib/file-validation'
 import { generateAlbumAccessToken, buildRenditionUrl } from '@/lib/photo-access'
 import { getRateLimitSettings, getClientSessionTimeoutSeconds } from '@/lib/settings'
 import { z } from 'zod'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
+import { safeParseBody } from '@/lib/validation'
 
 export const runtime = 'nodejs'
 
@@ -46,18 +47,19 @@ export async function GET(
   try {
     const album = await prisma.photoAlbum.findUnique({
       where: { id: albumId },
-      include: { project: { select: { id: true, sharePassword: true, authMode: true, guestShowPhotos: true } } },
+      include: { project: { select: { id: true, authMode: true, guestShowPhotos: true } } },
     })
 
     if (!album || album.projectId !== projectId) {
       return NextResponse.json({ error: photoMessages.albumNotFound || 'Album not found' }, { status: 404 })
     }
 
-    const accessCheck = await verifyProjectAccess(request, projectId, album.project.sharePassword, album.project.authMode, {
+    const accessCheck = await verifyProjectAccess(request, projectId, album.project.authMode, {
       allowGuest: album.project.guestShowPhotos,
       requiredPermission: 'view',
     })
-    if (!accessCheck.authorized) {
+    const sessionId = accessCheck.shareTokenSessionId
+    if (!accessCheck.authorized || !sessionId) {
       return NextResponse.json({ error: photoMessages.unauthorized || 'Unauthorized' }, { status: 403 })
     }
 
@@ -89,7 +91,6 @@ export async function GET(
       }),
     ])
 
-    const sessionId = accessCheck.shareTokenSessionId || `guest:${Date.now()}`
     const contentToken = await generateAlbumAccessToken(albumId, projectId, request, sessionId, accessCheck.isGuest === true)
     const ttlSeconds = await getClientSessionTimeoutSeconds()
 
@@ -155,20 +156,17 @@ export async function POST(
       return NextResponse.json({ error: photoMessages.albumNotFound || 'Album not found' }, { status: 404 })
     }
 
-    const currentUser = await getCurrentUserFromRequest(request)
-    if (!currentUser) {
-      return NextResponse.json({ error: photoMessages.unauthorized || 'Unauthorized' }, { status: 401 })
-    }
-
-    const body = await request.json()
-    const parsed = createPhotoSchema.safeParse(body)
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const parsed = createPhotoSchema.safeParse(parsedBody.data)
     if (!parsed.success) {
       return NextResponse.json({ error: parsed.error.issues[0].message }, { status: 400 })
     }
     const { fileName, fileSize, mimeType } = parsed.data
 
     const photoValidation = validatePhotoFile(fileName, mimeType || 'application/octet-stream')
-    if (!photoValidation.valid) {
+    const sanitizedFileName = photoValidation.sanitizedFilename
+    if (!photoValidation.valid || !sanitizedFileName) {
       return NextResponse.json(
         { error: photoValidation.error || photoMessages.invalidPhotoFile || 'Invalid photo file' },
         { status: 400 }
@@ -176,7 +174,6 @@ export async function POST(
     }
 
     const timestamp = Date.now()
-    const sanitizedFileName = photoValidation.sanitizedFilename || fileName.replace(/[^a-zA-Z0-9._-]/g, '_').substring(0, 255)
     const storagePath = `projects/${projectId}/photos/${albumId}/photo-${timestamp}-${sanitizedFileName}`
 
     const photo = await prisma.photo.create({
@@ -184,10 +181,10 @@ export async function POST(
         albumId,
         fileName: sanitizedFileName,
         fileSize: BigInt(fileSize),
-        fileType: mimeType || 'application/octet-stream',
+        fileType: sanitizeContentType(mimeType),
         storagePath,
-        uploadedBy: currentUser.id,
-        uploadedByName: currentUser.name || currentUser.email,
+        uploadedBy: authResult.id,
+        uploadedByName: authResult.name || authResult.email,
       },
     })
 

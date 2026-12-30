@@ -5,6 +5,7 @@ import { rateLimit } from '@/lib/rate-limit'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { z } from 'zod'
 import { logError } from '@/lib/logging'
+import { safeParseBodyTolerant } from '@/lib/validation'
 
 export const runtime = 'nodejs'
 
@@ -44,7 +45,9 @@ export async function POST(
     const { id: projectId } = await params
 
     // Parse request body to get unapprove options
-    const body = await request.json().catch(() => ({}))
+    const parsedBody = await safeParseBodyTolerant(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data
     const parsed = unapproveSchema.safeParse(body)
     if (!parsed.success) {
       return NextResponse.json({ error: parsed.error.issues[0].message }, { status: 400 })

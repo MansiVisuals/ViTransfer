@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db'
 import { getPrimaryRecipient } from '@/lib/recipients'
-import { rateLimit } from '@/lib/rate-limit'
+import { rateLimitByIp } from '@/lib/rate-limit'
 import { verifyProjectAccess } from '@/lib/project-access'
 import { sanitizeComment } from '@/lib/comment-sanitization'
+import { fetchProjectComments } from '@/lib/comment-helpers'
 import { getRateLimitSettings } from '@/lib/settings'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
@@ -34,7 +35,7 @@ export async function GET(
     const { ipRateLimit } = await getRateLimitSettings()
 
     // Rate limiting to prevent scraping
-    const rateLimitResult = await rateLimit(request, {
+    const rateLimitResult = await rateLimitByIp(request, {
       windowMs: 60 * 1000,
       maxRequests: ipRateLimit ? Math.max(1, Math.min(ipRateLimit, 1000)) : 30,
       message: shareMessages?.tooManyRequests || 'Too many requests. Please slow down.'
@@ -47,7 +48,6 @@ export async function GET(
       where: { slug: token },
       select: {
         id: true,
-        sharePassword: true,
         authMode: true,
         companyName: true,
         hideFeedback: true,
@@ -66,13 +66,8 @@ export async function GET(
       return NextResponse.json([])
     }
 
-    // Get primary recipient for author name
-    const primaryRecipient = await getPrimaryRecipient(project.id)
-    // Priority: companyName → primary recipient → 'Client'
-    const fallbackName = project.companyName || primaryRecipient?.name || 'Client'
-
     // Verify project access using bearer admin/share tokens
-    const accessCheck = await verifyProjectAccess(request, project.id, project.sharePassword, project.authMode)
+    const accessCheck = await verifyProjectAccess(request, project.id, project.authMode)
 
     if (!accessCheck.authorized) {
       return accessCheck.errorResponse!
@@ -85,50 +80,12 @@ export async function GET(
       return NextResponse.json([])
     }
 
-    const assetSelect = {
-      select: {
-        id: true,
-        fileName: true,
-        fileSize: true,
-        fileType: true,
-        category: true,
-        createdAt: true,
-      },
-    }
+    // Get primary recipient for author name
+    const primaryRecipient = await getPrimaryRecipient(project.id)
+    // Priority: companyName → primary recipient → 'Client'
+    const fallbackName = project.companyName || primaryRecipient?.name || 'Client'
 
-    // Fetch comments with nested replies
-    const comments = await prisma.comment.findMany({
-      where: {
-        projectId: project.id,
-        parentId: null, // Only top-level comments
-      },
-      include: {
-        user: {
-          select: {
-            id: true,
-            name: true,
-            username: true,
-            email: true,
-          }
-        },
-        assets: assetSelect,
-        replies: {
-          include: {
-            user: {
-              select: {
-                id: true,
-                name: true,
-                username: true,
-                email: true,
-              }
-            },
-            assets: assetSelect,
-          },
-          orderBy: { createdAt: 'asc' }
-        }
-      },
-      orderBy: { createdAt: 'asc' }
-    })
+    const comments = await fetchProjectComments(project.id)
 
     // Sanitize comments - never expose PII to non-admins
     const sanitizedComments = comments.map((comment: any) => sanitizeComment(

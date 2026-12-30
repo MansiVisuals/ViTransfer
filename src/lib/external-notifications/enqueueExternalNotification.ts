@@ -26,30 +26,7 @@ export async function enqueueExternalNotification(job: ExtendedNotificationJob):
     try {
       const eventType = job.eventType as NotificationEventType
 
-      // Parse data from body if pushData not provided
-      let pushData = job.pushData || {}
-
-      // Try to extract info from body for common patterns
-      if (!pushData.projectTitle && job.body) {
-        const projectMatch = job.body.match(/Project:([^\n]*)/)
-        if (projectMatch) pushData.projectTitle = projectMatch[1].trim()
-      }
-      if (!pushData.videoName && job.body) {
-        const videoMatch = job.body.match(/Video:([^\n]*)/)
-        if (videoMatch) pushData.videoName = videoMatch[1].trim()
-      }
-      if (!pushData.email && job.body) {
-        const emailMatch = job.body.match(/(?:Email|Client):([^\n]*)/)
-        if (emailMatch) pushData.email = emailMatch[1].trim()
-      }
-      if (!pushData.authorName && job.body) {
-        const authorMatch = job.body.match(/Client:([^\n(]*)/)
-        if (authorMatch) pushData.authorName = authorMatch[1].trim()
-      }
-      if (!pushData.content && job.body) {
-        const commentMatch = job.body.match(/Comment:([^\n]*)/)
-        if (commentMatch) pushData.content = commentMatch[1].trim()
-      }
+      const pushData = job.pushData || {}
 
       const payload = await createNotificationPayload(eventType, {
         projectTitle: pushData.projectTitle,
@@ -86,7 +63,7 @@ export async function enqueueExternalNotification(job: ExtendedNotificationJob):
     const queue = getExternalNotificationQueue()
     await queue.add('send', job)
   } catch (error) {
-    logError('[EXTERNAL-NOTIFICATIONS] Failed to enqueue job', {
+    logError('[EXTERNAL-NOTIFICATIONS] Failed to enqueue job', error, {
       eventType: job.eventType,
       destinationCount: job.destinationIds?.length || 0,
     })

@@ -5,7 +5,6 @@ import {
   getEmailTemplate,
   saveEmailTemplate,
   resetEmailTemplate,
-  setEmailTemplateEnabled,
   getLocalizedPlaceholdersForType,
   getDefaultTemplate,
   buildLocalizedDefaultTemplate,
@@ -15,9 +14,9 @@ import {
   EMAIL_TEMPLATE_TYPES,
   type EmailTemplateType,
 } from '@/lib/email-template-system'
-import { prisma } from '@/lib/db'
-import { loadLocaleMessages } from '@/i18n/locale'
+import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
+import { safeParseBody } from '@/lib/validation'
 
 
 export const runtime = 'nodejs'
@@ -38,8 +37,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
   const { type } = await params
 
-  const settings = await prisma.settings.findFirst({ select: { language: true } })
-  const locale = settings?.language || 'en'
+  const locale = await getConfiguredLocale()
   const messages = await loadLocaleMessages(locale).catch(() => null)
   const templateMessages = messages?.settings?.emailTemplates
 
@@ -117,8 +115,7 @@ export async function PUT(request: NextRequest, { params }: RouteParams) {
   }
 
   const { type } = await params
-  const settings = await prisma.settings.findFirst({ select: { language: true } })
-  const locale = settings?.language || 'en'
+  const locale = await getConfiguredLocale()
   const messages = await loadLocaleMessages(locale).catch(() => null)
   const templateMessages = messages?.settings?.emailTemplates
 
@@ -139,7 +136,9 @@ export async function PUT(request: NextRequest, { params }: RouteParams) {
   const templateType = type as EmailTemplateType
 
   try {
-    const body = await request.json()
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data
     const { subject, bodyContent } = body
 
     if (!subject || typeof subject !== 'string') {
@@ -195,8 +194,7 @@ export async function DELETE(request: NextRequest, { params }: RouteParams) {
   }
 
   const { type } = await params
-  const settings = await prisma.settings.findFirst({ select: { language: true } })
-  const locale = settings?.language || 'en'
+  const locale = await getConfiguredLocale()
   const messages = await loadLocaleMessages(locale).catch(() => null)
   const templateMessages = messages?.settings?.emailTemplates
 
@@ -248,65 +246,6 @@ export async function DELETE(request: NextRequest, { params }: RouteParams) {
     logError('[API] Failed to reset email template:', error)
     return NextResponse.json(
       { error: templateMessages?.failedToResetTemplate || 'Failed to reset email template' },
-      { status: 500 }
-    )
-  }
-}
-
-/**
- * PATCH /api/settings/email-templates/[type]
- */
-export async function PATCH(request: NextRequest, { params }: RouteParams) {
-  const authResult = await requireApiAdmin(request)
-  if (authResult instanceof Response) {
-    return authResult
-  }
-
-  const { type } = await params
-  const settings = await prisma.settings.findFirst({ select: { language: true } })
-  const locale = settings?.language || 'en'
-  const messages = await loadLocaleMessages(locale).catch(() => null)
-  const templateMessages = messages?.settings?.emailTemplates
-
-  const rateLimitResult = await rateLimit(
-    request,
-    { windowMs: 60 * 1000, maxRequests: 30, message: templateMessages?.tooManyUpdatesSlowDown || 'Too many updates. Please slow down.' },
-    'email-template-enable-toggle'
-  )
-  if (rateLimitResult) return rateLimitResult
-
-  if (!Object.keys(EMAIL_TEMPLATE_TYPES).includes(type)) {
-    return NextResponse.json(
-      { error: templateMessages?.invalidTemplateType || 'Invalid template type' },
-      { status: 400 }
-    )
-  }
-
-  try {
-    const body = await request.json()
-    const { enabled } = body
-
-    if (typeof enabled !== 'boolean') {
-      return NextResponse.json(
-        { error: templateMessages?.invalidEnabledValue || 'Enabled must be a boolean' },
-        { status: 400 }
-      )
-    }
-
-    const templateType = type as EmailTemplateType
-    await setEmailTemplateEnabled(templateType, enabled)
-
-    return NextResponse.json({
-      success: true,
-      enabled,
-      message: enabled
-        ? (templateMessages?.templateEnabled || 'Template enabled')
-        : (templateMessages?.templateDisabled || 'Template disabled'),
-    })
-  } catch (error) {
-    logError('[API] Failed to toggle email template enabled state:', error)
-    return NextResponse.json(
-      { error: templateMessages?.failedToUpdateTemplateStatus || 'Failed to update template status' },
       { status: 500 }
     )
   }

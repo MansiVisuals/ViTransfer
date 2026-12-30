@@ -1,29 +1,7 @@
 import { prisma } from '@/lib/db'
+import { ACCENT_COLORS, DEFAULT_ACCENT_COLOR, isAccentColorKey } from '@/lib/accent-colors'
 
-type AccentKey =
-  | 'blue'
-  | 'purple'
-  | 'green'
-  | 'orange'
-  | 'red'
-  | 'pink'
-  | 'teal'
-  | 'amber'
-  | 'stone'
-  | 'gold'
-
-const accentPalette: Record<AccentKey, string> = {
-  blue: 'hsl(211 100% 50%)',
-  purple: 'hsl(262 83% 58%)',
-  green: 'hsl(145 63% 42%)',
-  orange: 'hsl(25 95% 53%)',
-  red: 'hsl(0 84% 60%)',
-  pink: 'hsl(330 81% 60%)',
-  teal: 'hsl(173 80% 40%)',
-  amber: 'hsl(38 92% 50%)',
-  stone: 'hsl(30 12% 50%)',
-  gold: 'hsl(37 56% 65%)',
-}
+const DEFAULT_ACCENT = `hsl(${ACCENT_COLORS[DEFAULT_ACCENT_COLOR].light})`
 
 export async function getAccentColor(): Promise<string> {
   try {
@@ -31,10 +9,10 @@ export async function getAccentColor(): Promise<string> {
       where: { id: 'default' },
       select: { accentColor: true },
     })
-    const accentKey = (settings?.accentColor as AccentKey | undefined) || 'blue'
-    return accentPalette[accentKey] || accentPalette.blue
+    const accentKey = settings?.accentColor
+    return isAccentColorKey(accentKey) ? `hsl(${ACCENT_COLORS[accentKey].light})` : DEFAULT_ACCENT
   } catch {
-    return accentPalette.blue
+    return DEFAULT_ACCENT
   }
 }
 

@@ -176,7 +176,7 @@ const TEMPLATE_PLACEHOLDERS: Record<EmailTemplateType, PlaceholderDefinition[]> 
 }
 
 // Template metadata for UI display
-export interface TemplateMetadata {
+interface TemplateMetadata {
   type: EmailTemplateType
   name: string
   description: string
@@ -265,7 +265,7 @@ export const TEMPLATE_METADATA: TemplateMetadata[] = [
 ]
 
 // Default template content
-export interface DefaultTemplate {
+interface DefaultTemplate {
   type: EmailTemplateType
   name: string
   description: string
@@ -745,12 +745,13 @@ export async function getEmailTemplate(type: EmailTemplateType, locale?: string)
   isCustom: boolean
 }> {
   try {
-    const template = await (prisma as any).emailTemplate?.findUnique({
+    const template = await prisma.emailTemplate.findUnique({
       where: { type },
       select: { subject: true, bodyContent: true, isCustom: true, enabled: true },
     })
 
-    if (template && template.enabled) {
+    // A row that was never customised holds no content of its own; the localized default applies.
+    if (template && template.enabled && template.isCustom) {
       return {
         subject: template.subject,
         bodyContent: template.bodyContent,
@@ -793,15 +794,16 @@ export function replacePlaceholders(
   content: string,
   values: Record<string, string>
 ): string {
-  let result = content
-
-  // Replace standard placeholders
+  const lookup = new Map<string, string>()
   for (const [key, value] of Object.entries(values)) {
-    const placeholder = key.startsWith('{{') ? key : `{{${key}}}`
-    result = result.replace(new RegExp(escapeRegex(placeholder), 'g'), value)
+    lookup.set(key.startsWith('{{') ? key : `{{${key}}}`, value ?? '')
   }
+  if (lookup.size === 0) return content
 
-  return result
+  // Single pass with a function replacer: a substituted value is never scanned for
+  // further placeholders, and `$&`, `$$` etc. in a value stay literal.
+  const pattern = new RegExp(Array.from(lookup.keys(), escapeRegex).join('|'), 'g')
+  return content.replace(pattern, (placeholder) => lookup.get(placeholder) ?? placeholder)
 }
 
 function escapeRegex(str: string): string {
@@ -816,7 +818,7 @@ export async function saveEmailTemplate(
 ): Promise<void> {
   const metadata = TEMPLATE_METADATA.find(t => t.type === type)
 
-  await (prisma as any).emailTemplate?.upsert({
+  await prisma.emailTemplate.upsert({
     where: { type },
     create: {
       type,
@@ -839,46 +841,9 @@ export async function saveEmailTemplate(
 
 /** Reset template to default */
 export async function resetEmailTemplate(type: EmailTemplateType): Promise<void> {
-  await (prisma as any).emailTemplate?.deleteMany({
+  await prisma.emailTemplate.deleteMany({
     where: { type },
   })
-}
-
-/** Enable or disable a template override */
-export async function setEmailTemplateEnabled(
-  type: EmailTemplateType,
-  enabled: boolean
-): Promise<void> {
-  await (prisma as any).emailTemplate?.upsert({
-    where: { type },
-    create: {
-      type,
-      name: TEMPLATE_METADATA.find(t => t.type === type)?.name || type,
-      description: TEMPLATE_METADATA.find(t => t.type === type)?.description || null,
-      subject: getDefaultTemplate(type)?.subject || '',
-      bodyContent: getDefaultTemplate(type)?.bodyContent || '',
-      isCustom: false,
-      enabled,
-    },
-    update: {
-      enabled,
-      updatedAt: new Date(),
-    },
-  })
-}
-
-// Type for database template record (matches Prisma model)
-interface DbEmailTemplate {
-  id: string
-  type: string
-  name: string
-  description: string | null
-  subject: string
-  bodyContent: string
-  isCustom: boolean
-  enabled: boolean
-  createdAt: Date
-  updatedAt: Date
 }
 
 /**
@@ -896,8 +861,8 @@ export async function getAllTemplates(locale?: string): Promise<Array<{
   enabled: boolean
 }>> {
   // Get all custom templates from database
-  const customTemplates: DbEmailTemplate[] = await (prisma as any).emailTemplate?.findMany() || []
-  const customMap = new Map<string, DbEmailTemplate>(customTemplates.map(t => [t.type, t]))
+  const customTemplates = await prisma.emailTemplate.findMany()
+  const customMap = new Map(customTemplates.map(t => [t.type, t]))
 
   // Load locale messages for template names/descriptions and default content
   let settingsMessages: Record<string, any> = {}
@@ -923,7 +888,7 @@ export async function getAllTemplates(locale?: string): Promise<Array<{
     let subject = ''
     let bodyContent = ''
 
-    if (custom) {
+    if (custom?.isCustom) {
       subject = custom.subject
       bodyContent = custom.bodyContent
     } else if (locale && Object.keys(emailMessages).length > 0) {

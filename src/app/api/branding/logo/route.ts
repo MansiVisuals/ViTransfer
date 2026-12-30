@@ -1,6 +1,5 @@
 import { NextResponse } from 'next/server'
-import { getFilePath } from '@/lib/storage'
-import fs from 'fs/promises'
+import { readFileBuffer } from '@/lib/storage'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 
 export const runtime = 'nodejs'
@@ -14,13 +13,14 @@ export async function GET() {
   const settingsMessages = messages?.settings || {}
 
   try {
-    const filePath = getFilePath(STORAGE_PATH)
-    const data = await fs.readFile(filePath)
-    return new NextResponse(data, {
+    const data = await readFileBuffer(STORAGE_PATH)
+    return new NextResponse(new Uint8Array(data), {
       status: 200,
       headers: {
         'Content-Type': 'image/svg+xml',
         'Cache-Control': 'public, max-age=300, must-revalidate',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; sandbox",
       },
     })
   } catch {

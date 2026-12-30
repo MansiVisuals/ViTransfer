@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireApiAdmin } from '@/lib/auth'
 import { testEmailConnection } from '@/lib/email'
-import { emailSchema } from '@/lib/validation'
+import { emailSchema, safeParseBody } from '@/lib/validation'
 import { rateLimit } from '@/lib/rate-limit'
 import { prisma } from '@/lib/db'
 import { decrypt } from '@/lib/encryption'
@@ -12,6 +12,10 @@ export const runtime = 'nodejs'
 
 
 export const dynamic = 'force-dynamic'
+
+function normalizeSmtpField(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
 
 export async function POST(request: NextRequest) {
   const locale = await getConfiguredLocale().catch(() => 'en')
@@ -34,7 +38,9 @@ export async function POST(request: NextRequest) {
     }, 'settings-test-email', authResult.id)
     if (rateLimitResult) return rateLimitResult
 
-    const { testEmail, smtpConfig } = await request.json()
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const { testEmail, smtpConfig } = parsedBody.data
 
     if (!testEmail) {
       return NextResponse.json(
@@ -52,12 +58,21 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    // SECURITY: If smtpPassword is the masked placeholder, replace with stored password
+    // SECURITY: The masked placeholder stands for the stored password, which is only
+    // sent to the server and account it was saved for.
     if (smtpConfig?.smtpPassword === '••••••••') {
       const stored = await prisma.settings.findUnique({
         where: { id: 'default' },
-        select: { smtpPassword: true },
+        select: { smtpServer: true, smtpUsername: true, smtpPassword: true },
       })
+      const sameServer = normalizeSmtpField(smtpConfig.smtpServer).toLowerCase() === normalizeSmtpField(stored?.smtpServer).toLowerCase()
+      const sameUsername = normalizeSmtpField(smtpConfig.smtpUsername) === normalizeSmtpField(stored?.smtpUsername)
+      if (!sameServer || !sameUsername) {
+        return NextResponse.json(
+          { error: emailMessages.reenterSmtpPasswordToTest || 'Re-enter the SMTP password to test a different server or username.' },
+          { status: 400 }
+        )
+      }
       smtpConfig.smtpPassword = stored?.smtpPassword ? decrypt(stored.smtpPassword) : null
     }
 

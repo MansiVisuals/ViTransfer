@@ -7,6 +7,7 @@ import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { invalidateSecuritySettingsCache, isHttpsManagedByEnvironment } from '@/lib/settings'
 import { logError, logMessage } from '@/lib/logging'
 import { invalidateSecuritySettingsCache as invalidateVideoAccessSecurityCache } from '@/lib/video-access'
+import { safeParseBody } from '@/lib/validation'
 
 export const runtime = 'nodejs'
 
@@ -25,6 +26,11 @@ function parsePositiveInteger(value: unknown): number | null {
 
 function isHotlinkProtectionValue(value: unknown): value is 'DISABLED' | 'LOG_ONLY' | 'BLOCK_STRICT' {
   return value === 'DISABLED' || value === 'LOG_ONLY' || value === 'BLOCK_STRICT'
+}
+
+// For update data: an omitted key keeps the stored value (Prisma skips undefined fields).
+function whenProvided<T>(input: unknown, value: T): T | undefined {
+  return input === undefined ? undefined : value
 }
 
 function isClientSessionTimeoutUnit(value: unknown): value is 'MINUTES' | 'HOURS' | 'DAYS' | 'WEEKS' {
@@ -116,8 +122,17 @@ export async function PATCH(request: NextRequest) {
     return authResult
   }
 
+  const rateLimitResult = await rateLimit(request, {
+    windowMs: 60 * 1000,
+    maxRequests: 30,
+    message: settingsSecurityMessages.tooManyRequestsSlowDown || 'Too many requests. Please slow down.'
+  }, 'security-settings-write', authResult.id)
+  if (rateLimitResult) return rateLimitResult
+
   try {
-    const body = await request.json()
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data
 
     const {
       httpsEnabled,
@@ -246,7 +261,7 @@ export async function PATCH(request: NextRequest) {
 
     if (shareTokenTtlSeconds !== undefined && shareTokenTtlSeconds !== null) {
       const val = parseInt(shareTokenTtlSeconds, 10)
-      if (isNaN(val) || val <= 60 || val > 24 * 60 * 60) {
+      if (isNaN(val) || val < 60 || val > 24 * 60 * 60) {
         return NextResponse.json(
           { error: settingsSecurityMessages.shareTokenTtlMustBeBetween60And86400 || 'Share token TTL must be between 60 seconds and 86400 seconds' },
           { status: 400 }
@@ -315,24 +330,24 @@ export async function PATCH(request: NextRequest) {
     const settings = await prisma.securitySettings.upsert({
       where: { id: 'default' },
       update: {
-        httpsEnabled: effectiveHttpsEnabled,
-        hotlinkProtection: hotlinkProtection ?? 'LOG_ONLY',
-        ipRateLimit: ipRateLimit ? parseInt(ipRateLimit, 10) : 1000,
-        sessionRateLimit: sessionRateLimit ? parseInt(sessionRateLimit, 10) : 600,
-        shareSessionRateLimit: shareSessionRateLimit ? parseInt(shareSessionRateLimit, 10) : 300,
-        uploadRateLimit: uploadRateLimit ? parseInt(uploadRateLimit, 10) : 600,
-        videoUploadRateLimit: videoUploadRateLimit ? parseInt(videoUploadRateLimit, 10) : 50,
-        shareTokenTtlSeconds: shareTokenTtlSeconds ? parseInt(shareTokenTtlSeconds, 10) : null,
-        downloadTokenTtlSeconds: downloadTokenTtlSeconds ? parseInt(downloadTokenTtlSeconds, 10) : 14400,
-        downloadTokenMaxUses: downloadTokenMaxUses ? parseInt(downloadTokenMaxUses, 10) : 3,
-        passwordAttempts: passwordAttempts ? parseInt(passwordAttempts, 10) : 5,
-        sessionTimeoutValue: sessionTimeoutValue ? parseInt(sessionTimeoutValue, 10) : 15,
-        sessionTimeoutUnit: sessionTimeoutUnit || 'MINUTES',
-        adminSessionTimeoutValue: adminSessionTimeoutValue ? parseInt(adminSessionTimeoutValue, 10) : 15,
-        adminSessionTimeoutUnit: adminSessionTimeoutUnit || 'MINUTES',
-        trackAnalytics: trackAnalytics ?? true,
-        trackSecurityLogs: trackSecurityLogs ?? true,
-        viewSecurityEvents: viewSecurityEvents ?? false,
+        httpsEnabled: isHttpsManagedByEnvironment() ? effectiveHttpsEnabled : whenProvided(httpsEnabled, effectiveHttpsEnabled),
+        hotlinkProtection: whenProvided(hotlinkProtection, hotlinkProtection ?? 'LOG_ONLY'),
+        ipRateLimit: whenProvided(ipRateLimit, ipRateLimit ? parseInt(ipRateLimit, 10) : 1000),
+        sessionRateLimit: whenProvided(sessionRateLimit, sessionRateLimit ? parseInt(sessionRateLimit, 10) : 600),
+        shareSessionRateLimit: whenProvided(shareSessionRateLimit, shareSessionRateLimit ? parseInt(shareSessionRateLimit, 10) : 300),
+        uploadRateLimit: whenProvided(uploadRateLimit, uploadRateLimit ? parseInt(uploadRateLimit, 10) : 600),
+        videoUploadRateLimit: whenProvided(videoUploadRateLimit, videoUploadRateLimit ? parseInt(videoUploadRateLimit, 10) : 50),
+        shareTokenTtlSeconds: whenProvided(shareTokenTtlSeconds, shareTokenTtlSeconds ? parseInt(shareTokenTtlSeconds, 10) : null),
+        downloadTokenTtlSeconds: whenProvided(downloadTokenTtlSeconds, downloadTokenTtlSeconds ? parseInt(downloadTokenTtlSeconds, 10) : 14400),
+        downloadTokenMaxUses: whenProvided(downloadTokenMaxUses, downloadTokenMaxUses ? parseInt(downloadTokenMaxUses, 10) : 3),
+        passwordAttempts: whenProvided(passwordAttempts, passwordAttempts ? parseInt(passwordAttempts, 10) : 5),
+        sessionTimeoutValue: whenProvided(sessionTimeoutValue, sessionTimeoutValue ? parseInt(sessionTimeoutValue, 10) : 15),
+        sessionTimeoutUnit: whenProvided(sessionTimeoutUnit, sessionTimeoutUnit || 'MINUTES'),
+        adminSessionTimeoutValue: whenProvided(adminSessionTimeoutValue, adminSessionTimeoutValue ? parseInt(adminSessionTimeoutValue, 10) : 15),
+        adminSessionTimeoutUnit: whenProvided(adminSessionTimeoutUnit, adminSessionTimeoutUnit || 'MINUTES'),
+        trackAnalytics: whenProvided(trackAnalytics, trackAnalytics ?? true),
+        trackSecurityLogs: whenProvided(trackSecurityLogs, trackSecurityLogs ?? true),
+        viewSecurityEvents: whenProvided(viewSecurityEvents, viewSecurityEvents ?? false),
       },
       create: {
         id: 'default',
@@ -363,32 +378,27 @@ export async function PATCH(request: NextRequest) {
     // SECURITY: Invalidate sessions when security settings change
     let invalidationLog: string[] = []
 
-    // 1. Session timeout changed → Invalidate ALL share sessions globally
-    //    Reason: Existing sessions may exceed new timeout
-    if (sessionTimeoutChanged) {
+    // 1. Session timeout changed or hotlink protection became more restrictive
+    //    → Invalidate ALL share sessions globally, once
+    //    Reason: Existing sessions may exceed the new timeout, and a stricter policy applies immediately
+    if (sessionTimeoutChanged || hotlinkProtectionChanged) {
       try {
         const count = await invalidateAllShareSessions()
-        invalidationLog.push(`Invalidated ${count} share sessions (timeout changed)`)
-        logMessage(`[SECURITY] Session timeout changed - invalidated ${count} share sessions`)
+        if (sessionTimeoutChanged) {
+          invalidationLog.push(`Invalidated ${count} share sessions (timeout changed)`)
+          logMessage(`[SECURITY] Session timeout changed - invalidated ${count} share sessions`)
+        }
+        if (hotlinkProtectionChanged) {
+          invalidationLog.push(`Invalidated ${count} share sessions (hotlink protection strengthened)`)
+          logMessage(`[SECURITY] Hotlink protection strengthened - invalidated ${count} share sessions`)
+        }
       } catch (error) {
-        logError('[SECURITY] Failed to invalidate sessions after timeout change:', error)
+        logError('[SECURITY] Failed to invalidate share sessions after a security settings change:', error)
         // Don't fail the request if session invalidation fails
       }
     }
 
-    // 2. Hotlink protection became more restrictive → Invalidate ALL share sessions
-    //    Reason: New security policy should apply immediately
-    if (hotlinkProtectionChanged) {
-      try {
-        const count = await invalidateAllShareSessions()
-        invalidationLog.push(`Invalidated ${count} share sessions (hotlink protection strengthened)`)
-        logMessage(`[SECURITY] Hotlink protection strengthened - invalidated ${count} share sessions`)
-      } catch (error) {
-        logError('[SECURITY] Failed to invalidate sessions after hotlink change:', error)
-      }
-    }
-
-    // 3. Password attempts changed → Clear all rate limit counters
+    // 2. Password attempts changed → Clear all rate limit counters
     //    Reason: New limit should apply to fresh attempts
     if (passwordAttemptsChanged) {
       try {

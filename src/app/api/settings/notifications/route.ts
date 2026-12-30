@@ -4,7 +4,7 @@ import { requireApiAdmin } from '@/lib/auth'
 import { rateLimit } from '@/lib/rate-limit'
 import { encrypt } from '@/lib/encryption'
 import { NOTIFICATION_EVENT_TYPES } from '@/lib/external-notifications/constants'
-import { createNotificationDestinationSchema } from '@/lib/validation'
+import { createNotificationDestinationSchema, safeParseBodyTolerant } from '@/lib/validation'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
 
@@ -106,8 +106,14 @@ export async function POST(request: NextRequest) {
   if (rateLimitResult) return rateLimitResult
 
   try {
-    const json = await request.json()
-    const parsed = createNotificationDestinationSchema.parse(json)
+    const parsedBody = await safeParseBodyTolerant(request)
+    if (!parsedBody.success) return parsedBody.response
+    const json = parsedBody.data
+    const validation = createNotificationDestinationSchema.safeParse(json)
+    if (!validation.success) {
+      return NextResponse.json({ error: validation.error.issues[0].message }, { status: 400 })
+    }
+    const parsed = validation.data
 
     const secretsEncrypted =
       parsed.provider === 'NTFY' && !parsed.secrets.accessToken
@@ -118,7 +124,7 @@ export async function POST(request: NextRequest) {
     const created = await prisma.notificationDestination.create({
       data: {
         name: parsed.name,
-        enabled: true,
+        enabled: parsed.enabled ?? true,
         provider: parsed.provider,
         config: parsed.config,
         secretsEncrypted: secretsEncrypted ?? undefined,
@@ -151,9 +157,7 @@ export async function POST(request: NextRequest) {
       { status: 201 }
     )
   } catch (error) {
-    if (error instanceof Error) {
-      return NextResponse.json({ error: error.message }, { status: 400 })
-    }
+    logError('Error creating notification destination:', error)
     return NextResponse.json({ error: notificationsMessages.failedToCreateNotificationDestination || 'Failed to create notification destination' }, { status: 500 })
   }
 }

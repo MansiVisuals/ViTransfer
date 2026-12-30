@@ -1,10 +1,10 @@
 import { NextResponse } from 'next/server'
-import { getFilePath } from '@/lib/storage'
+import { readFileBuffer, uploadFile } from '@/lib/storage'
 import { prisma } from '@/lib/db'
-import fs from 'fs/promises'
 import sharp from 'sharp'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
+import { ACCENT_COLORS, DEFAULT_ACCENT_COLOR, isAccentColorKey, type AccentColorKey } from '@/lib/accent-colors'
 
 
 export const runtime = 'nodejs'
@@ -12,21 +12,9 @@ export const dynamic = 'force-dynamic'
 
 const STORAGE_PATH = 'branding/logo.svg'
 const CACHE_PATH = 'branding/logo.png'
-const DEFAULT_CACHE_PREFIX = 'branding/default-logo-'
 
-// Accent color hex values (must match email.ts)
-const ACCENT_COLOR_HEX: Record<string, string> = {
-  blue: '#007AFF',
-  purple: '#8B5CF6',
-  green: '#22C55E',
-  orange: '#F97316',
-  red: '#EF4444',
-  pink: '#EC4899',
-  teal: '#14B8A6',
-  amber: '#F59E0B',
-  stone: '#9d9487',
-  gold: '#DEC091',
-}
+// The default logo depends only on the accent colour, so one render per colour is kept in memory.
+const defaultLogoPngs = new Map<AccentColorKey, Buffer>()
 
 /**
  * Generate default logo SVG with accent color
@@ -46,24 +34,17 @@ function buildDefaultLogoSvg(accentHex: string, size: number): string {
  * Uses custom uploaded logo if available, otherwise generates default logo with accent color
  */
 export async function GET() {
-  const locale = await getConfiguredLocale().catch(() => 'en')
-  const messages = await loadLocaleMessages(locale).catch(() => null)
-  const settingsMessages = messages?.settings || {}
-
   try {
-    const customLogoPath = getFilePath(STORAGE_PATH)
-    let hasCustomLogo = false
+    let customSvg: Buffer | null = null
     try {
-      await fs.access(customLogoPath)
-      hasCustomLogo = true
+      customSvg = await readFileBuffer(STORAGE_PATH)
     } catch {
-      // File doesn't exist
+      // No custom logo
     }
-    
-    if (hasCustomLogo) {
-      const pngPath = getFilePath(CACHE_PATH)
+
+    if (customSvg) {
       try {
-        const cachedPng = await fs.readFile(pngPath)
+        const cachedPng = await readFileBuffer(CACHE_PATH)
         return new NextResponse(new Uint8Array(cachedPng), {
           status: 200,
           headers: {
@@ -75,14 +56,13 @@ export async function GET() {
         // No cached PNG
       }
 
-      const svgData = await fs.readFile(customLogoPath)
-      const pngBuffer = await sharp(svgData)
+      const pngBuffer = await sharp(customSvg)
         .resize({ height: 88, withoutEnlargement: false })
         .png()
         .toBuffer()
 
       try {
-        await fs.writeFile(pngPath, pngBuffer)
+        await uploadFile(CACHE_PATH, pngBuffer, pngBuffer.byteLength, 'image/png')
       } catch {
         // Ignore cache write errors
       }
@@ -100,32 +80,15 @@ export async function GET() {
       where: { id: 'default' },
       select: { accentColor: true },
     })
-    const accentKey = settings?.accentColor || 'blue'
-    const accentHex = ACCENT_COLOR_HEX[accentKey] || ACCENT_COLOR_HEX.blue
-    
-    const defaultCachePath = getFilePath(`${DEFAULT_CACHE_PREFIX}${accentKey}.png`)
-    try {
-      const cachedPng = await fs.readFile(defaultCachePath)
-      return new NextResponse(new Uint8Array(cachedPng), {
-        status: 200,
-        headers: {
-          'Content-Type': 'image/png',
-          'Cache-Control': 'public, max-age=3600, must-revalidate',
-        },
-      })
-    } catch {
-      // No cached PNG
-    }
+    const accentKey = isAccentColorKey(settings?.accentColor) ? settings.accentColor : DEFAULT_ACCENT_COLOR
 
-    const svgString = buildDefaultLogoSvg(accentHex, 88)
-    const pngBuffer = await sharp(Buffer.from(svgString))
-      .png()
-      .toBuffer()
-
-    try {
-      await fs.writeFile(defaultCachePath, pngBuffer)
-    } catch {
-      // Ignore cache write errors
+    let pngBuffer = defaultLogoPngs.get(accentKey)
+    if (!pngBuffer) {
+      const svgString = buildDefaultLogoSvg(ACCENT_COLORS[accentKey].hex, 88)
+      pngBuffer = await sharp(Buffer.from(svgString))
+        .png()
+        .toBuffer()
+      defaultLogoPngs.set(accentKey, pngBuffer)
     }
 
     return new NextResponse(new Uint8Array(pngBuffer), {
@@ -137,6 +100,8 @@ export async function GET() {
     })
   } catch (error) {
     logError('[BRANDING:LOGO-PNG] Error:', error)
-    return NextResponse.json({ error: settingsMessages.failedToGenerateLogo || 'Failed to generate logo' }, { status: 500 })
+    const locale = await getConfiguredLocale().catch(() => 'en')
+    const messages = await loadLocaleMessages(locale).catch(() => null)
+    return NextResponse.json({ error: messages?.settings?.failedToGenerateLogo || 'Failed to generate logo' }, { status: 500 })
   }
 }

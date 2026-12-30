@@ -4,8 +4,9 @@ import { requireApiAdmin } from '@/lib/auth'
 import { rateLimit } from '@/lib/rate-limit'
 import { decrypt, encrypt } from '@/lib/encryption'
 import { NOTIFICATION_EVENT_TYPES } from '@/lib/external-notifications/constants'
-import { updateNotificationDestinationSchema } from '@/lib/validation'
+import { updateNotificationDestinationSchema, safeParseBodyTolerant } from '@/lib/validation'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
+import { logError } from '@/lib/logging'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -55,8 +56,14 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ i
       return NextResponse.json({ error: notificationsMessages.notificationDestinationNotFound || 'Notification destination not found' }, { status: 404 })
     }
 
-    const json = await request.json()
-    const parsed = updateNotificationDestinationSchema.parse(json)
+    const parsedBody = await safeParseBodyTolerant(request)
+    if (!parsedBody.success) return parsedBody.response
+    const json = parsedBody.data
+    const validation = updateNotificationDestinationSchema.safeParse(json)
+    if (!validation.success) {
+      return NextResponse.json({ error: validation.error.issues[0].message }, { status: 400 })
+    }
+    const parsed = validation.data
 
     if (parsed.provider !== existing.provider) {
       return NextResponse.json(
@@ -100,7 +107,7 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ i
       where: { id },
       data: {
         name: parsed.name,
-        enabled: true,
+        enabled: parsed.enabled,
         config: parsed.config,
         ...(secretsToUpdate !== undefined ? { secretsEncrypted: secretsToUpdate } : {}),
       },
@@ -148,9 +155,7 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ i
       updatedAt: refreshed!.updatedAt,
     })
   } catch (error) {
-    if (error instanceof Error) {
-      return NextResponse.json({ error: error.message }, { status: 400 })
-    }
+    logError('Error updating notification destination:', error)
     return NextResponse.json({ error: notificationsMessages.failedToUpdateNotificationDestination || 'Failed to update notification destination' }, { status: 500 })
   }
 }

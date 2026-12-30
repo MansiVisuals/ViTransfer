@@ -5,7 +5,7 @@ import { rateLimit } from '@/lib/rate-limit'
 import { prisma } from '@/lib/db'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
-import DOMPurify from 'isomorphic-dompurify'
+import { sanitizeSvg } from '@/lib/security/html-sanitization'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -46,39 +46,6 @@ function detectFaviconKind(contentType: string, head: Buffer): FaviconExt | null
   return null
 }
 
-/**
- * Sanitize SVG using the same strict allow-list as the logo upload. SVGs are
- * the only favicon format with XSS risk (they can carry <script>); PNG and ICO
- * are binary and safe to store as-is.
- */
-function sanitizeSvg(svgText: string): string | null {
-  const clean = DOMPurify.sanitize(svgText, {
-    USE_PROFILES: { svg: true, svgFilters: true },
-    ALLOWED_TAGS: [
-      'svg', 'path', 'g', 'circle', 'rect', 'line', 'polyline',
-      'polygon', 'ellipse', 'text', 'tspan', 'defs', 'clipPath',
-      'linearGradient', 'radialGradient', 'stop', 'mask', 'symbol', 'use',
-      'title', 'desc', 'marker',
-    ],
-    ALLOWED_ATTR: [
-      'viewBox', 'xmlns', 'xmlns:xlink', 'd', 'fill', 'stroke', 'stroke-width',
-      'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'stroke-dashoffset',
-      'transform', 'cx', 'cy', 'r', 'x', 'y', 'width', 'height',
-      'rx', 'ry', 'points', 'id', 'class', 'opacity', 'fill-opacity',
-      'stroke-opacity', 'fill-rule', 'clip-rule', 'clip-path',
-      'offset', 'stop-color', 'stop-opacity', 'gradientUnits', 'gradientTransform',
-      'x1', 'y1', 'x2', 'y2', 'font-size', 'font-family', 'font-weight',
-      'text-anchor', 'dominant-baseline', 'letter-spacing',
-      'marker-start', 'marker-mid', 'marker-end', 'markerWidth', 'markerHeight',
-      'refX', 'refY', 'orient', 'markerUnits',
-      'href', 'xlink:href',
-    ],
-    ALLOW_DATA_ATTR: false,
-  })
-  if (!clean || !clean.trim().toLowerCase().startsWith('<svg')) return null
-  return clean
-}
-
 async function removeAllFaviconFiles(): Promise<void> {
   for (const path of Object.values(FAVICON_PATHS)) {
     try { await deleteFile(path) } catch { /* ignore missing */ }
@@ -101,6 +68,12 @@ export async function POST(request: NextRequest) {
   if (rateLimitResult) return rateLimitResult
 
   const contentType = (request.headers.get('content-type') || '').toLowerCase()
+
+  // A declared length over the limit is refused before the body is read
+  if (Number(request.headers.get('content-length')) > MAX_SIZE_BYTES) {
+    return NextResponse.json({ error: settingsMessages.faviconTooLarge || 'Favicon too large (max 100 KB)' }, { status: 400 })
+  }
+
   const buffer = Buffer.from(await request.arrayBuffer())
 
   if (buffer.byteLength === 0) {

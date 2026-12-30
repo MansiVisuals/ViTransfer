@@ -7,9 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > IMPORTANT FOR DOCKER USERS: Starting with v1.0.0, the ViTransfer Docker image moved from `crypt010/vitransfer` to `mansivisuals/vitransfer`. If you are upgrading an existing install, update your Docker Compose, Quadlet, and manual `docker pull` or `podman pull` commands to use the new repository.
 
-## [1.4.13] - 2027-01-04
+## [1.4.13] - 2026-12-30
 
 Security, reliability and cleanup pass across the app, the worker and the container setup.
+
+### Action required
+- Recipient portal: set **App Domain** in Admin Settings. Without it no portal sign-in emails are sent.
+- Quadlet: do not overwrite `vitransfer-postgres.container` on an existing install. The new file sets `PGDATA` to a subfolder, so Postgres would start with an empty database.
+- Quadlet: change `Restart=unless-stopped` to `Restart=always` in your units; systemd ignores the old value.
+- API scripts: replace calls to the endpoints listed under Removed. Downloads go through `/api/videos/[id]/download-token` and `/api/videos/[id]/assets/download-zip-token`.
+- Optional: update your compose file for the new worker health check. Tuning variables already in your `.env` take effect once you do.
 
 ### Added
 - Worker container health check that follows a heartbeat file, in the three compose files and the quadlet unit.
@@ -35,7 +42,7 @@ Security, reliability and cleanup pass across the app, the worker and the contai
 - Admin approval of a video queues its clean preview, as client approval does.
 - H.264 level is chosen by the encoder instead of fixed at 4.1.
 - Container: migrations and readiness probes run as the app user; `openssl-dev` is no longer installed.
-- Quadlet: the shared uploads volume uses `:z`; passwords are generated as hex.
+- Quadlet: the shared uploads volume uses `:z`, units use `Restart=always`, Postgres sets `PGDATA`, `TZ` can be set, and passwords are generated as hex.
 - Pages are served `noindex`; brand icons are cached for 5 minutes; the language toggle shows the admin default language.
 - `/admin/users/new`, `/admin/users/[id]` and `/admin/projects/new` redirect to the list pages, which hold these forms as dialogs.
 - `SECURITY.md`: fixes ship in the latest release only.

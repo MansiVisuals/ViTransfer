@@ -115,7 +115,6 @@ if podman pull docker.io/mansivisuals/vitransfer:latest; then
 else
     echo "⚠️  Failed to pull image. You may need to login first:"
     echo "   podman login docker.io"
-    echo "   (username: mansivisuals)"
 fi
 
 echo ""

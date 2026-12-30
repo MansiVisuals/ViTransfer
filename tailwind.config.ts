@@ -101,9 +101,6 @@ const config: Config = {
         'elevation-lg': 'var(--shadow-lg)',
         'elevation-xl': 'var(--shadow-xl)',
       },
-      backdropBlur: {
-        'glass': '20px',
-      },
     },
   },
   plugins: [require("tailwindcss-animate")],

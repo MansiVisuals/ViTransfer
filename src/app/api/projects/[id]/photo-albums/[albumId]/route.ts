@@ -6,6 +6,7 @@ import { deleteDirectory } from '@/lib/storage'
 import { z } from 'zod'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
+import { safeParseBody } from '@/lib/validation'
 
 export const runtime = 'nodejs'
 
@@ -49,7 +50,9 @@ export async function PATCH(
       return NextResponse.json({ error: photoMessages.albumNotFound || 'Album not found' }, { status: 404 })
     }
 
-    const body = await request.json()
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data
     const parsed = updateAlbumSchema.safeParse(body)
     if (!parsed.success) {
       return NextResponse.json({ error: photoMessages.invalidAlbumName || 'Invalid album name' }, { status: 400 })

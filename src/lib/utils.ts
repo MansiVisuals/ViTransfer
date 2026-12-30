@@ -1,6 +1,6 @@
 import { type ClassValue, clsx } from "clsx"
 import { twMerge } from "tailwind-merge"
-import { NextRequest } from 'next/server'
+import type { NextRequest } from 'next/server'
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
@@ -56,7 +56,7 @@ export function formatDate(date: Date | string): string {
   // Server-side: use TZ environment variable
   const timezone = typeof window !== 'undefined'
     ? Intl.DateTimeFormat().resolvedOptions().timeZone
-    : process.env.TZ!
+    : process.env.TZ || 'UTC'
 
   const formatter = new Intl.DateTimeFormat('en-US', {
     timeZone: timezone,
@@ -96,7 +96,7 @@ export function formatDateTime(date: Date | string): string {
   // Server-side: use TZ environment variable
   const timezone = typeof window !== 'undefined'
     ? Intl.DateTimeFormat().resolvedOptions().timeZone
-    : process.env.TZ!
+    : process.env.TZ || 'UTC'
 
   const dateStr = formatDate(d)
 
@@ -126,7 +126,9 @@ export async function generateUniqueSlug(
   prisma: any,
   excludeId?: string
 ): Promise<string> {
-  let slug = generateSlug(title)
+  // Titles without any ASCII letters or digits would otherwise produce an empty slug
+  const base = generateSlug(title) || 'project'
+  let slug = base
   let counter = 1
 
   while (true) {
@@ -138,7 +140,7 @@ export async function generateUniqueSlug(
       break
     }
 
-    slug = `${generateSlug(title)}-${counter}`
+    slug = `${base}-${counter}`
     counter++
   }
 

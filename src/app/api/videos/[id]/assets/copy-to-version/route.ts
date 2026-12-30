@@ -5,6 +5,7 @@ import { rateLimit } from '@/lib/rate-limit'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { z } from 'zod'
 import { logError } from '@/lib/logging'
+import { safeParseBody } from '@/lib/validation'
 
 export const runtime = 'nodejs'
 
@@ -46,8 +47,9 @@ export async function POST(
   const { id: sourceVideoId } = await params
 
   try {
-    const body = await request.json()
-    const parsed = copyAssetsSchema.safeParse(body)
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const parsed = copyAssetsSchema.safeParse(parsedBody.data)
     if (!parsed.success) {
       return NextResponse.json(
         { error: parsed.error.issues[0].message },
@@ -59,6 +61,7 @@ export async function POST(
     // Verify source video exists
     const sourceVideo = await prisma.video.findUnique({
       where: { id: sourceVideoId },
+      select: { projectId: true },
     })
 
     if (!sourceVideo) {
@@ -68,6 +71,7 @@ export async function POST(
     // Verify target video exists and is in same project
     const targetVideo = await prisma.video.findUnique({
       where: { id: targetVideoId },
+      select: { projectId: true },
     })
 
     if (!targetVideo) {
@@ -95,28 +99,25 @@ export async function POST(
 
     // Copy assets to target video (create new asset records pointing to same storage)
     // This is a symlink-like approach - multiple asset records point to same file
-    const copiedAssets = await Promise.all(
-      assets.map((asset) =>
-        prisma.videoAsset.create({
-          data: {
-            videoId: targetVideoId,
-            fileName: asset.fileName,
-            fileSize: asset.fileSize,
-            fileType: asset.fileType,
-            storagePath: asset.storagePath, // Same storage path (symlink approach)
-            category: asset.category,
-            uploadedBy: asset.uploadedBy,
-            uploadedByName: asset.uploadedByName,
-            uploadCompletedAt: new Date(), // File already exists — mark complete immediately
-          },
-        })
-      )
-    )
+    const uploadCompletedAt = new Date() // File already exists — mark complete immediately
+    const { count: copiedCount } = await prisma.videoAsset.createMany({
+      data: assets.map((asset) => ({
+        videoId: targetVideoId,
+        fileName: asset.fileName,
+        fileSize: asset.fileSize,
+        fileType: asset.fileType,
+        storagePath: asset.storagePath, // Same storage path (symlink approach)
+        category: asset.category,
+        uploadedBy: asset.uploadedBy,
+        uploadedByName: asset.uploadedByName,
+        uploadCompletedAt,
+      })),
+    })
 
     return NextResponse.json({
       success: true,
-      message: videoMessages.assetsCopiedSuccessfully || `Successfully copied ${copiedAssets.length} asset(s) to target version`,
-      copiedCount: copiedAssets.length,
+      message: videoMessages.assetsCopiedSuccessfully || `Successfully copied ${copiedCount} asset(s) to target version`,
+      copiedCount,
     })
   } catch (error) {
     logError('Error copying assets to version:', error)

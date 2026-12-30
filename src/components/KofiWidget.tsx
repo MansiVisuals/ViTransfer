@@ -9,7 +9,6 @@ import { useTranslations } from 'next-intl'
 declare global {
   interface Window {
     openKofiWidget?: () => void
-    closeKofiWidget?: () => void
   }
 }
 
@@ -18,13 +17,11 @@ export default function KofiWidget() {
   const [isOpen, setIsOpen] = useState(false)
 
   useEffect(() => {
-    // Expose global functions to open/close Ko-fi dialog
+    // Expose a global function to open the Ko-fi dialog
     window.openKofiWidget = () => setIsOpen(true)
-    window.closeKofiWidget = () => setIsOpen(false)
 
     return () => {
       delete window.openKofiWidget
-      delete window.closeKofiWidget
     }
   }, [])
 

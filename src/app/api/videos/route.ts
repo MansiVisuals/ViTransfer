@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { safeParseBody } from '@/lib/validation'
 import { prisma } from '@/lib/db'
 import { requireApiAdmin } from '@/lib/auth'
 import { rateLimit } from '@/lib/rate-limit'
@@ -36,22 +37,42 @@ export async function POST(request: NextRequest) {
   if (rateLimitResult) return rateLimitResult
 
   try {
-    const body = await request.json()
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data ?? {}
     const { projectId, versionLabel, originalFileName, originalFileSize, name, mimeType } = body
 
     // Validate required fields
-    if (!name || !name.trim()) {
+    if (typeof name !== 'string' || !name.trim()) {
   return NextResponse.json({ error: videoMessages.videoNameRequired || 'Video name is required' }, { status: 400 })
     }
 
     const videoName = name.trim()
 
+    if (typeof projectId !== 'string' || !projectId) {
+      return NextResponse.json({ error: videoMessages.projectNotFoundApi || 'Project not found' }, { status: 404 })
+    }
+
+    if (versionLabel !== undefined && versionLabel !== null && typeof versionLabel !== 'string') {
+      return NextResponse.json(
+        { error: videoMessages.invalidVersionLabel || 'Invalid request: versionLabel must be a non-empty string' },
+        { status: 400 }
+      )
+    }
+
+    const fileSizeBytes = typeof originalFileSize === 'number' || typeof originalFileSize === 'string'
+      ? Number(originalFileSize)
+      : NaN
+    if (!Number.isSafeInteger(fileSizeBytes) || fileSizeBytes <= 0) {
+      return NextResponse.json({ error: 'Invalid file size' }, { status: 400 })
+    }
+
+    if (typeof originalFileName !== 'string' || !originalFileName) {
+      return NextResponse.json({ error: 'Invalid file' }, { status: 400 })
+    }
+
     // Validate uploaded file
-    const fileValidation = validateUploadedFile(
-      originalFileName || 'upload.mp4',
-      mimeType || 'video/mp4',
-      originalFileSize || 0
-    )
+    const fileValidation = validateUploadedFile(originalFileName, mimeType || 'video/mp4')
 
     if (!fileValidation.valid) {
       return NextResponse.json(
@@ -60,7 +81,7 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    const sanitizedOriginalFileName = fileValidation.sanitizedFilename || sanitizeFilename(originalFileName || 'upload.mp4')
+    const sanitizedOriginalFileName = fileValidation.sanitizedFilename || sanitizeFilename(originalFileName)
 
     // Get the project and existing videos with the same name
     const project = await prisma.project.findUnique({
@@ -71,6 +92,7 @@ export async function POST(request: NextRequest) {
           orderBy: { version: 'desc' },
           take: 1,
         },
+        _count: { select: { videos: { where: { name: videoName } } } },
       },
     })
 
@@ -83,8 +105,8 @@ export async function POST(request: NextRequest) {
 
     // Check if revisions are enabled and validate (per-video tracking)
     if (project.enableRevisions && project.maxRevisions > 0) {
-      // Count existing versions for this specific video name (project.videos is already filtered by name)
-      const existingVersionCount = project.videos.length
+      // Count existing versions for this specific video name
+      const existingVersionCount = project._count.videos
 
       if (existingVersionCount >= project.maxRevisions) {
         return NextResponse.json(
@@ -102,7 +124,7 @@ export async function POST(request: NextRequest) {
         version: nextVersion,
         versionLabel: versionLabel || `v${nextVersion}`,
         originalFileName,
-        originalFileSize: BigInt(originalFileSize),
+        originalFileSize: BigInt(fileSizeBytes),
         originalStoragePath: `projects/${projectId}/videos/original-${Date.now()}-${sanitizedOriginalFileName}`,
         status: 'UPLOADING',
         duration: 0,

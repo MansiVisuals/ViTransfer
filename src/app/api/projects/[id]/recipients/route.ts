@@ -5,6 +5,7 @@ import { z } from 'zod'
 import { rateLimit } from '@/lib/rate-limit'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
+import { safeParseBody } from '@/lib/validation'
 
 export const runtime = 'nodejs'
 
@@ -65,18 +66,30 @@ export async function POST(
   const locale = await getConfiguredLocale().catch(() => 'en')
   const messages = await loadLocaleMessages(locale).catch(() => null)
   const recipientMessages = messages?.recipients || {}
+  const projectMessages = messages?.projects || {}
 
   const authResult = await requireApiAdmin(request)
   if (authResult instanceof Response) {
     return authResult
   }
 
+  // Rate limiting: 30 requests per minute
+  const rateLimitResult = await rateLimit(request, {
+    windowMs: 60 * 1000,
+    maxRequests: 30,
+    message: projectMessages.tooManyRequestsGeneric || 'Too many requests. Please slow down.'
+  }, 'recipient-create')
+  if (rateLimitResult) {
+    return rateLimitResult
+  }
+
   try {
     const { id: projectId } = await params
-    const body = await request.json()
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
 
     // Validate input
-    const validation = addRecipientSchema.safeParse(body)
+    const validation = addRecipientSchema.safeParse(parsedBody.data)
     if (!validation.success) {
       const message = validation.error.issues[0].message
       const localizedError = message === 'INVALID_EMAIL_FORMAT'

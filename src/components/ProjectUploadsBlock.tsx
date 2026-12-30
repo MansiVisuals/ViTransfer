@@ -7,6 +7,8 @@ import { formatFileSize } from '@/lib/utils'
 import { Button } from './ui/button'
 import { apiFetch } from '@/lib/api-client'
 import { logError } from '@/lib/logging'
+import { formatAssetCategory } from '@/lib/asset-validation'
+import { triggerDownload } from '@/lib/trigger-download'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from './ui/dialog'
 
 interface ProjectUpload {
@@ -34,11 +36,6 @@ function formatDate(dateStr: string): string {
     hour: '2-digit',
     minute: '2-digit',
   })
-}
-
-function getCategoryLabel(category: string | null, otherLabel: string): string {
-  if (!category) return otherLabel
-  return category.charAt(0).toUpperCase() + category.slice(1)
 }
 
 function getUploadIcon(fileType: string, fileName: string, category: string | null) {
@@ -157,14 +154,7 @@ export default function ProjectUploadsBlock({ projectId, onCountChange }: Projec
         return
       }
       const { url } = await res.json()
-      const a = document.createElement('a')
-      a.href = url
-      a.download = ''
-      a.rel = 'noopener'
-      a.style.display = 'none'
-      document.body.appendChild(a)
-      a.click()
-      document.body.removeChild(a)
+      triggerDownload(url)
     } catch (error) {
       logError('Error downloading project upload:', error)
     } finally {
@@ -181,6 +171,12 @@ export default function ProjectUploadsBlock({ projectId, onCountChange }: Projec
       })
       if (res.ok) {
         setUploads((prev) => prev.filter((u) => u.id !== upload.id))
+        setSelectedIds(prev => {
+          if (!prev.has(upload.id)) return prev
+          const next = new Set(prev)
+          next.delete(upload.id)
+          return next
+        })
       }
     } catch (error) {
       logError('Error deleting project upload:', error)
@@ -219,14 +215,7 @@ export default function ProjectUploadsBlock({ projectId, onCountChange }: Projec
         )
         if (!res.ok) continue
         const { url } = await res.json()
-        const a = document.createElement('a')
-        a.href = url
-        a.download = ''
-        a.rel = 'noopener'
-        a.style.display = 'none'
-        document.body.appendChild(a)
-        a.click()
-        document.body.removeChild(a)
+        triggerDownload(url)
         // Browsers will batch simultaneous downloads otherwise; small gap helps.
         await new Promise((r) => setTimeout(r, 200))
       } catch (error) {
@@ -350,11 +339,11 @@ export default function ProjectUploadsBlock({ projectId, onCountChange }: Projec
                         </div>
                         <div>
                           <p className="text-xs text-muted-foreground">{tc('type')}</p>
-                          <p>{upload.fileType || getCategoryLabel(upload.category, t('otherCategory'))}</p>
+                          <p>{upload.fileType || formatAssetCategory(upload.category, t('otherCategory'))}</p>
                         </div>
                         <div>
                           <p className="text-xs text-muted-foreground">{tc('details')}</p>
-                          <p>{formatFileSize(Number(upload.fileSize))} • {getCategoryLabel(upload.category, t('otherCategory'))}</p>
+                          <p>{formatFileSize(Number(upload.fileSize))} • {formatAssetCategory(upload.category, t('otherCategory'))}</p>
                         </div>
                         <div>
                           <p className="text-xs text-muted-foreground">{t('uploadedBy')}</p>

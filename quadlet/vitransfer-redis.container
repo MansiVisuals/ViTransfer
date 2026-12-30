@@ -35,7 +35,7 @@ SecurityLabelDisable=true
 NoNewPrivileges=true
 
 [Service]
-Restart=unless-stopped
+Restart=always
 TimeoutStartSec=900
 
 [Install]

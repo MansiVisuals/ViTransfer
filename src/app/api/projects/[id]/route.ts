@@ -9,12 +9,14 @@ import { flushPendingClientNotifications } from '@/lib/notifications'
 import { invalidateShareTokensByProject } from '@/lib/session-invalidation'
 import { rateLimit } from '@/lib/rate-limit'
 import { sanitizeComment } from '@/lib/comment-sanitization'
-import { updateProjectSchema } from '@/lib/validation'
+import { safeParseBody, updateProjectSchema } from '@/lib/validation'
 import { syncCompanyToDirectory } from '@/lib/client-directory-sync'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError, logMessage } from '@/lib/logging'
 
 export const runtime = 'nodejs'
+
+const FILE_DELETE_BATCH_SIZE = 10
 
 export async function GET(
   request: NextRequest,
@@ -122,6 +124,7 @@ export async function GET(
 
     return NextResponse.json(projectData)
   } catch (error) {
+    logError('Error fetching project:', error)
     return NextResponse.json(
       { error: projectMessages.unableToProcessRequest || 'Unable to process request' },
       { status: 500 }
@@ -152,12 +155,28 @@ export async function PATCH(
 
   try {
     const { id } = await params
-    const body = await request.json()
-    const parsed = updateProjectSchema.safeParse(body)
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const parsed = updateProjectSchema.safeParse(parsedBody.data)
     if (!parsed.success) {
       return NextResponse.json({ error: parsed.error.issues[0].message }, { status: 400 })
     }
     const validatedBody = parsed.data
+
+    const currentProject = await prisma.project.findUnique({
+      where: { id },
+      select: {
+        authMode: true,
+        sharePassword: true,
+        guestMode: true,
+        guestLatestOnly: true,
+        clientNotificationSchedule: true,
+      },
+    })
+
+    if (!currentProject) {
+      return NextResponse.json({ error: projectMessages.projectNotFoundApi || 'Project not found' }, { status: 404 })
+    }
 
     const updateData: any = {}
 
@@ -256,16 +275,6 @@ export async function PATCH(
             { status: 400 }
           )
         }
-
-        if (validatedBody.watermarkText.length > 100) {
-          return NextResponse.json(
-            {
-              error: projectMessages.watermarkTextTooLong || 'Watermark text too long',
-              details: projectMessages.watermarkTextTooLongDetails || 'Watermark text must be 100 characters or less'
-            },
-            { status: 400 }
-          )
-        }
       }
 
       updateData.watermarkText = validatedBody.watermarkText || null
@@ -330,15 +339,6 @@ export async function PATCH(
     let guestLatestOnlyWasChanged = false
 
     if (validatedBody.sharePassword !== undefined || validatedBody.authMode !== undefined || validatedBody.guestMode !== undefined || validatedBody.guestLatestOnly !== undefined) {
-      const currentProject = await prisma.project.findUnique({
-        where: { id },
-        select: { authMode: true, sharePassword: true, guestMode: true, guestLatestOnly: true }
-      })
-
-      if (!currentProject) {
-        return NextResponse.json({ error: projectMessages.projectNotFoundApi || 'Project not found' }, { status: 404 })
-      }
-
       if (validatedBody.sharePassword !== undefined) {
         const currentPassword = currentProject.sharePassword ? decrypt(currentProject.sharePassword) : null
 
@@ -364,7 +364,7 @@ export async function PATCH(
         const newPassword = validatedBody.sharePassword !== undefined ? validatedBody.sharePassword : undefined
 
         if (newPassword === undefined && (newAuthMode === 'PASSWORD' || newAuthMode === 'BOTH')) {
-          const currentPassword = currentProject?.sharePassword ? decrypt(currentProject.sharePassword) : null
+          const currentPassword = currentProject.sharePassword ? decrypt(currentProject.sharePassword) : null
 
           if (!currentPassword) {
             return NextResponse.json(
@@ -399,12 +399,7 @@ export async function PATCH(
 
     // Separate validation when only password is being cleared without authMode change
     if (validatedBody.sharePassword !== undefined && validatedBody.authMode === undefined) {
-      const currentProject = await prisma.project.findUnique({
-        where: { id },
-        select: { authMode: true }
-      })
-
-      if ((currentProject?.authMode === 'PASSWORD' || currentProject?.authMode === 'BOTH') &&
+      if ((currentProject.authMode === 'PASSWORD' || currentProject.authMode === 'BOTH') &&
           (validatedBody.sharePassword === null || validatedBody.sharePassword === '')) {
         return NextResponse.json(
           { error: projectMessages.cannotRemovePasswordWhilePasswordAuth || 'Cannot remove password when using password authentication mode. Switch to "No Authentication" first.' },
@@ -422,11 +417,7 @@ export async function PATCH(
 
     let previousClientSchedule: string | null = null
     if (validatedBody.clientNotificationSchedule !== undefined) {
-      const current = await prisma.project.findUnique({
-        where: { id },
-        select: { clientNotificationSchedule: true }
-      })
-      previousClientSchedule = current?.clientNotificationSchedule || null
+      previousClientSchedule = currentProject.clientNotificationSchedule || null
       updateData.clientNotificationSchedule = validatedBody.clientNotificationSchedule
     }
     if (validatedBody.clientNotificationTime !== undefined) {
@@ -476,13 +467,14 @@ export async function PATCH(
     }
 
     if (validatedBody.companyName && updateData.companyName) {
-      syncCompanyToDirectory(id, updateData.companyName).catch(err => {
+      syncCompanyToDirectory(updateData.companyName).catch(err => {
         logError('Failed to sync company to client directory:', err)
       })
     }
 
     return NextResponse.json(project)
   } catch (error) {
+    logError('Error updating project:', error)
     return NextResponse.json(
       { error: projectMessages.operationFailed || 'Operation failed' },
       { status: 500 }
@@ -515,9 +507,21 @@ export async function DELETE(
     const { id } = await params
     const project = await prisma.project.findUnique({
       where: { id },
-      include: {
-        videos: { include: { assets: true } },
-        projectUploads: true,
+      select: {
+        videos: {
+          select: {
+            originalStoragePath: true,
+            preview2160Path: true,
+            preview1080Path: true,
+            preview720Path: true,
+            cleanPreview2160Path: true,
+            cleanPreview1080Path: true,
+            cleanPreview720Path: true,
+            thumbnailPath: true,
+            assets: { select: { storagePath: true } },
+          },
+        },
+        projectUploads: { select: { storagePath: true } },
       },
     })
 
@@ -546,14 +550,19 @@ export async function DELETE(
     }
     filePaths.push(...project.projectUploads.map((upload) => upload.storagePath))
 
-    for (const filePath of filePaths) {
-      if (!filePath) continue
-      try {
-        await deleteFile(filePath)
-      } catch (error) {
-        logError(`Failed to delete file ${filePath} for project ${id}:`, error)
-        // Continue deleting remaining files even if one fails
-      }
+    // Copied assets share one stored file, so each path is deleted once
+    const uniquePaths = Array.from(new Set(filePaths.filter((filePath): filePath is string => Boolean(filePath))))
+    for (let i = 0; i < uniquePaths.length; i += FILE_DELETE_BATCH_SIZE) {
+      await Promise.all(
+        uniquePaths.slice(i, i + FILE_DELETE_BATCH_SIZE).map(async (filePath) => {
+          try {
+            await deleteFile(filePath)
+          } catch (error) {
+            logError(`Failed to delete file ${filePath} for project ${id}:`, error)
+            // Continue deleting remaining files even if one fails
+          }
+        })
+      )
     }
 
     // Final sweep: remove the project directory and any stray/empty folders.
@@ -583,6 +592,7 @@ export async function DELETE(
       message: projectMessages.projectDeletedSuccessfully || 'Project and all related files deleted successfully'
     })
   } catch (error) {
+    logError('Error deleting project:', error)
     return NextResponse.json(
       { error: projectMessages.operationFailed || 'Operation failed' },
       { status: 500 }

@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { cache } from "react";
 import { Inter } from "next/font/google";
 import "./globals.css";
 import { AccentColorProvider } from "@/components/AccentColorProvider";
@@ -8,6 +9,7 @@ import { NextIntlClientProvider } from "next-intl";
 import { getLocale, getMessages } from "next-intl/server";
 import { headers } from "next/headers";
 import { prisma } from "@/lib/db";
+import { ACCENT_COLORS } from "@/lib/accent-colors";
 
 const inter = Inter({ subsets: ["latin"] });
 
@@ -17,20 +19,38 @@ export const runtime = 'nodejs';
 // Prevent caching to ensure fresh appearance settings on every request
 export const dynamic = 'force-dynamic';
 
+// One query per request, shared by generateMetadata and the layout
+const getBranding = cache(async () => {
+  try {
+    const settings = await prisma.settings.findUnique({
+      where: { id: 'default' },
+      select: { defaultTheme: true, accentColor: true, brandingLogoPath: true, brandingFaviconPath: true },
+    })
+    return {
+      defaultTheme: settings?.defaultTheme || 'auto',
+      accentColor: settings?.accentColor || 'blue',
+      hasCustomLogo: Boolean(settings?.brandingLogoPath),
+      customFavicon: settings?.brandingFaviconPath || null,
+    }
+  } catch {
+    return { defaultTheme: 'auto', accentColor: 'blue', hasCustomLogo: false, customFavicon: null }
+  }
+})
+
+// Values interpolated into the inline script: "<" is escaped so no value can close the script element
+function inlineJson(value: unknown): string {
+  return JSON.stringify(value).replace(/</g, '\\u003c')
+}
+
+const ACCENT_SHADES = Object.fromEntries(
+  Object.entries(ACCENT_COLORS).map(([key, color]) => [key, { light: color.light, dark: color.dark }])
+)
+
 export async function generateMetadata(): Promise<Metadata> {
   // Resolve the admin's custom favicon (if any). When set, it overrides all
   // built-in icon entries so the browser uses the operator's branding.
   // When not set, fall back to the built-in /brand/icon.svg endpoints.
-  let customFavicon: string | null = null
-  try {
-    const row = await prisma.settings.findUnique({
-      where: { id: 'default' },
-      select: { brandingFaviconPath: true },
-    })
-    customFavicon = row?.brandingFaviconPath || null
-  } catch {
-    customFavicon = null
-  }
+  const { customFavicon } = await getBranding()
 
   const icons: Metadata['icons'] = customFavicon
     ? {
@@ -55,6 +75,7 @@ export async function generateMetadata(): Promise<Metadata> {
     description: "Professional video review and approval platform",
     manifest: '/manifest.json',
     icons,
+    robots: { index: false, follow: false },
     appleWebApp: {
       capable: true,
       statusBarStyle: 'black-translucent',
@@ -70,29 +91,13 @@ export const viewport = {
   themeColor: '#0a0a0a',
 }
 
-// Fetch appearance settings server-side for immediate application
-async function getAppearanceSettings() {
-  try {
-    const settings = await prisma.settings.findUnique({
-      where: { id: 'default' },
-      select: { defaultTheme: true, accentColor: true },
-    })
-    return {
-      defaultTheme: settings?.defaultTheme || 'auto',
-      accentColor: settings?.accentColor || 'blue',
-    }
-  } catch {
-    return { defaultTheme: 'auto', accentColor: 'blue' }
-  }
-}
-
 export default async function RootLayout({
   children,
 }: Readonly<{
   children: React.ReactNode;
 }>) {
   // Fetch admin appearance settings, locale, and nonce server-side
-  const appearance = await getAppearanceSettings()
+  const appearance = await getBranding()
   const locale = await getLocale()
   const messages = await getMessages()
   const headersList = await headers()
@@ -105,10 +110,10 @@ export default async function RootLayout({
         <script
           nonce={nonce}
           dangerouslySetInnerHTML={{
-            __html: `window.__STORAGE_PROVIDER__=${JSON.stringify(storageProvider)};(function() {
+            __html: `window.__STORAGE_PROVIDER__=${inlineJson(storageProvider)};(function() {
                 try {
-                  var serverDefaultTheme = '${appearance.defaultTheme}';
-                  var serverAccentColor = '${appearance.accentColor}';
+                  var serverDefaultTheme = ${inlineJson(appearance.defaultTheme)};
+                  var serverAccentColor = ${inlineJson(appearance.accentColor)};
 
                   // Apply theme
                   var userTheme = localStorage.getItem('theme');
@@ -119,8 +124,8 @@ export default async function RootLayout({
                   } else if (userTheme === 'light') {
                     document.documentElement.classList.remove('dark');
                   } else {
-                    // No user preference - use cached admin default or server default
-                    var adminDefault = localStorage.getItem('adminDefaultTheme') || serverDefaultTheme;
+                    // No user preference - use the admin default
+                    var adminDefault = serverDefaultTheme;
                     if (adminDefault === 'dark') {
                       document.documentElement.classList.add('dark');
                       isDark = true;
@@ -135,20 +140,9 @@ export default async function RootLayout({
                     }
                   }
 
-                  // Apply accent color from cache or server default
-                  var accentColors = {
-                    blue: { light: '211 100% 50%', dark: '209 100% 60%' },
-                    purple: { light: '262 83% 58%', dark: '262 83% 68%' },
-                    green: { light: '145 63% 42%', dark: '145 63% 49%' },
-                    orange: { light: '25 95% 53%', dark: '25 95% 60%' },
-                    red: { light: '0 84% 60%', dark: '0 84% 65%' },
-                    pink: { light: '330 81% 60%', dark: '330 81% 65%' },
-                    teal: { light: '173 80% 40%', dark: '173 80% 50%' },
-                    amber: { light: '38 92% 50%', dark: '38 92% 55%' },
-                    stone: { light: '30 12% 50%', dark: '30 12% 62%' },
-                    gold: { light: '37 56% 65%', dark: '37 56% 72%' }
-                  };
-                  var accentKey = localStorage.getItem('adminAccentColor') || serverAccentColor;
+                  // Apply accent color
+                  var accentColors = ${inlineJson(ACCENT_SHADES)};
+                  var accentKey = serverAccentColor;
                   if (accentKey && accentColors[accentKey]) {
                     var color = accentColors[accentKey];
                     var hsl = isDark ? color.dark : color.light;
@@ -168,9 +162,14 @@ export default async function RootLayout({
       <body className={`${inter.className} flex flex-col min-h-dvh overflow-x-hidden`}>
         <NextIntlClientProvider messages={messages}>
           <StorageConfigProvider provider={storageProvider}>
-            <AccentColorProvider />
-            <ServiceWorkerProvider />
-            <main className="flex-1 min-h-0 flex flex-col">{children}</main>
+            <AccentColorProvider
+              accentColor={appearance.accentColor}
+              defaultTheme={appearance.defaultTheme}
+              hasCustomLogo={appearance.hasCustomLogo}
+            >
+              <ServiceWorkerProvider />
+              <main className="flex-1 min-h-0 flex flex-col">{children}</main>
+            </AccentColorProvider>
           </StorageConfigProvider>
         </NextIntlClientProvider>
       </body>

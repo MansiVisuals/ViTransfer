@@ -1,6 +1,6 @@
 import { Comment } from '@prisma/client'
 import { prisma } from './db'
-import { sendCommentNotificationEmail, sendAdminCommentNotificationEmail, sendProjectApprovedEmail, sendAdminProjectApprovedEmail, getEmailSettings, sendEmail, getRecipientLocale } from './email'
+import { sendCommentNotificationEmail, sendAdminCommentNotificationEmail, sendProjectApprovedEmail, sendAdminProjectApprovedEmail, getEmailSettings, sendEmail, getRecipientLocales } from './email'
 import { generateNotificationSummaryEmail, generateAdminSummaryEmail } from './email-templates'
 import { getProjectRecipients } from './recipients'
 import { generateShareUrl } from './url'
@@ -19,7 +19,7 @@ interface NotificationContext {
 }
 
 interface ApprovalNotificationContext {
-  project: { id: string; title: string; slug: string; clientNotificationSchedule: string; watermarkEnabled?: boolean; photoOnlyShare?: boolean }
+  project: { id: string; title: string; slug: string; watermarkEnabled?: boolean; photoOnlyShare?: boolean }
   video?: { id: string; name: string; versionLabel?: string | null }
   approvedVideos?: Array<{ id: string; name: string }>
   approved: boolean // true = approved, false = unapproved
@@ -66,6 +66,8 @@ export async function sendImmediateNotification(context: NotificationContext, ta
     logMessage(`[IMMEDIATE→CLIENT]   Video: ${videoName} (${versionLabel})`)
     logMessage(`[IMMEDIATE→CLIENT]   Author: ${comment.authorName || (comment.isInternal ? 'Admin' : 'Client')}`)
 
+    const recipientLocales = await getRecipientLocales(recipients.map(r => r.email!))
+
     const emailPromises = recipients.map(async (recipient) => {
       let unsubscribeUrl: string | undefined
       try {
@@ -78,8 +80,6 @@ export async function sendImmediateNotification(context: NotificationContext, ta
       } catch {
         unsubscribeUrl = undefined
       }
-
-      const recipientLocale = await getRecipientLocale(recipient.email!)
 
       return sendCommentNotificationEmail({
         clientEmail: recipient.email!,
@@ -95,7 +95,7 @@ export async function sendImmediateNotification(context: NotificationContext, ta
         shareUrl,
         unsubscribeUrl,
         attachmentNames,
-        locale: recipientLocale,
+        locale: recipientLocales.get(recipient.email!),
       }).then(result => {
         if (result.success) {
           logMessage(`[IMMEDIATE→CLIENT]   Sent to ${recipient.email}`)
@@ -265,6 +265,8 @@ async function sendApprovalImmediately(context: ApprovalNotificationContext) {
   if (recipients.length > 0 && isComplete && approved && !project.photoOnlyShare) {
     logMessage(`[IMMEDIATE→CLIENT] Sending complete project approval to ${recipients.length} recipient(s)`)
 
+    const recipientLocales = await getRecipientLocales(recipients.map(r => r.email!))
+
     const emailPromises = recipients.map(async (recipient) => {
       let unsubscribeUrl: string | undefined
       try {
@@ -280,8 +282,6 @@ async function sendApprovalImmediately(context: ApprovalNotificationContext) {
 
       const isApprover = authorEmail && recipient.email?.toLowerCase() === authorEmail.toLowerCase()
 
-      const recipientLocale = await getRecipientLocale(recipient.email!)
-
       return sendProjectApprovedEmail({
         clientEmail: recipient.email!,
         clientName: recipient.name || 'Client',
@@ -293,7 +293,7 @@ async function sendApprovalImmediately(context: ApprovalNotificationContext) {
         approverName: authorName || undefined,
         isApprover: isApprover || false,
         watermarkEnabled: project.watermarkEnabled ?? true,
-        locale: recipientLocale,
+        locale: recipientLocales.get(recipient.email!),
       }).then(result => {
         if (result.success) {
           logMessage(`[IMMEDIATE→CLIENT]   Sent to ${recipient.email}`)
@@ -360,6 +360,35 @@ async function sendApprovalImmediately(context: ApprovalNotificationContext) {
   })
 }
 
+/** Split queued notifications into those to send and the ids whose comment was cancelled. */
+async function partitionCancelledNotifications<T extends { id: string; data: unknown }>(
+  notifications: T[]
+): Promise<{ validNotifications: T[]; cancelledIds: string[] }> {
+  const commentIdOf = (notification: T): string | undefined => (notification.data as any).commentId || undefined
+  const commentIds = Array.from(new Set(notifications.map(commentIdOf).filter((id): id is string => !!id)))
+
+  const cancelledComments = new Set<string>()
+  if (commentIds.length > 0) {
+    const flags = await getRedis().mget(commentIds.map(id => `comment_cancelled:${id}`))
+    flags.forEach((flag, index) => {
+      if (flag) cancelledComments.add(commentIds[index])
+    })
+  }
+
+  const validNotifications: T[] = []
+  const cancelledIds: string[] = []
+  for (const notification of notifications) {
+    const commentId = commentIdOf(notification)
+    if (commentId && cancelledComments.has(commentId)) {
+      cancelledIds.push(notification.id)
+    } else {
+      validNotifications.push(notification)
+    }
+  }
+
+  return { validNotifications, cancelledIds }
+}
+
 /**
  * Flush all pending admin notifications immediately as a summary email.
  * Called when admin notification schedule changes so queued items are not lost.
@@ -384,21 +413,7 @@ export async function flushPendingAdminNotifications(): Promise<void> {
       return
     }
 
-    const redis = getRedis()
-    const validNotifications = []
-    const cancelledIds: string[] = []
-
-    for (const notification of pendingNotifications) {
-      const commentId = (notification.data as any).commentId
-      if (commentId) {
-        const isCancelled = await redis.get(`comment_cancelled:${commentId}`)
-        if (isCancelled) {
-          cancelledIds.push(notification.id)
-          continue
-        }
-      }
-      validNotifications.push(notification)
-    }
+    const { validNotifications, cancelledIds } = await partitionCancelledNotifications(pendingNotifications)
 
     if (cancelledIds.length > 0) {
       await prisma.notificationQueue.deleteMany({
@@ -443,6 +458,7 @@ export async function flushPendingAdminNotifications(): Promise<void> {
 
     logMessage(`[FLUSH-ADMIN] Sending ${validNotifications.length} queued notification(s) to ${admins.length} admin(s)`)
 
+    let delivered = 0
     for (const admin of admins) {
       const summaryEmail = await generateAdminSummaryEmail({
         companyName,
@@ -454,11 +470,18 @@ export async function flushPendingAdminNotifications(): Promise<void> {
         locale: emailSettings.language || 'en',
       })
 
-      await sendEmail({
+      const result = await sendEmail({
         to: admin.email,
         subject: summaryEmail.subject,
         html: summaryEmail.html,
       })
+      if (result.success) delivered++
+    }
+
+    // Left queued for the regular schedule when nothing could be delivered
+    if (delivered === 0) {
+      logError('[FLUSH-ADMIN] No summary email could be delivered; notifications stay queued')
+      return
     }
 
     const ids = validNotifications.map(n => n.id)
@@ -480,10 +503,6 @@ export async function flushPendingAdminNotifications(): Promise<void> {
 }
 
 /**
- * Flush all pending client notifications for a project immediately as a summary email.
- * Called when a project's client notification schedule changes so queued items are not lost.
- */
-/**
  * Mark queued client notifications as handled without sending them. A photo-only
  * link shows no videos, so video feedback queued before the switch is dropped
  * rather than flushed.
@@ -497,6 +516,10 @@ export async function dropQueuedClientNotifications(queued: Array<{ id: string }
   return queued.length
 }
 
+/**
+ * Flush all pending client notifications for a project immediately as a summary email.
+ * Called when a project's client notification schedule changes so queued items are not lost.
+ */
 export async function flushPendingClientNotifications(projectId: string): Promise<void> {
   try {
     const project = await prisma.project.findUnique({
@@ -527,21 +550,7 @@ export async function flushPendingClientNotifications(projectId: string): Promis
       return
     }
 
-    const redis = getRedis()
-    const validNotifications = []
-    const cancelledIds: string[] = []
-
-    for (const notification of project.notificationQueue) {
-      const commentId = (notification.data as any).commentId
-      if (commentId) {
-        const isCancelled = await redis.get(`comment_cancelled:${commentId}`)
-        if (isCancelled) {
-          cancelledIds.push(notification.id)
-          continue
-        }
-      }
-      validNotifications.push(notification)
-    }
+    const { validNotifications, cancelledIds } = await partitionCancelledNotifications(project.notificationQueue)
 
     if (cancelledIds.length > 0) {
       await prisma.notificationQueue.deleteMany({
@@ -571,6 +580,9 @@ export async function flushPendingClientNotifications(projectId: string): Promis
 
     logMessage(`[FLUSH-CLIENT] Sending ${validNotifications.length} queued notification(s) to ${recipients.length} recipient(s) for "${project.title}"`)
 
+    const recipientLocales = await getRecipientLocales(recipients.map(r => r.email!))
+
+    let delivered = 0
     for (const recipient of recipients) {
       let unsubscribeUrl: string | undefined
       try {
@@ -594,14 +606,21 @@ export async function flushPendingClientNotifications(projectId: string): Promis
         period: 'before schedule change',
         notifications,
         unsubscribeUrl,
-        locale: await getRecipientLocale(recipient.email!),
+        locale: recipientLocales.get(recipient.email!),
       })
 
-      await sendEmail({
+      const result = await sendEmail({
         to: recipient.email!,
         subject: summaryEmail.subject,
         html: summaryEmail.html,
       })
+      if (result.success) delivered++
+    }
+
+    // Left queued for the regular schedule when nothing could be delivered
+    if (delivered === 0) {
+      logError('[FLUSH-CLIENT] No summary email could be delivered; notifications stay queued')
+      return
     }
 
     const ids = validNotifications.map(n => n.id)

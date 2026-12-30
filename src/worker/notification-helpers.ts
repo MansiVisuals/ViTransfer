@@ -1,8 +1,9 @@
 import { prisma } from '../lib/db'
+import { getRedis } from '../lib/redis'
 import { secondsToTimecode, parseTimecodeInput, isValidTimecode } from '../lib/timecode'
 import { logError, logMessage } from '../lib/logging'
 
-const MAX_ATTEMPTS = 3
+export const MAX_ATTEMPTS = 3
 
 /** Get period description string for email template */
 export function getPeriodString(schedule: string): string {
@@ -19,16 +20,18 @@ export function getPeriodString(schedule: string): string {
 }
 
 /**
- * Check if notifications should be sent now (CRON-like scheduling).
+ * Scheduled send time a summary is due for (CRON-like scheduling), or null when
+ * none is due. A summary covers what was queued up to that time; later entries
+ * wait for the next one.
  * TZ Note: All Date operations use container's TZ (set via TZ env var in docker-compose).
  */
-export function shouldSendNow(
+export function getDueSendTime(
   schedule: string,
   time: string | null,
   day: number | null,
   lastSent: Date | null,
   now: Date
-): boolean {
+): Date | null {
   const getTargetTime = (): Date | null => {
     switch (schedule) {
       case 'HOURLY':
@@ -62,17 +65,44 @@ export function shouldSendNow(
   }
 
   const target = getTargetTime()
-  if (!target) return false
+  if (!target) return null
 
   // Not past target time yet
-  if (now < target) return false
-
-  if (!lastSent) return true
+  if (now < target) return null
 
   // Already sent after this target
-  if (lastSent >= target) return false
+  if (lastSent && lastSent >= target) return null
 
-  return true
+  return target
+}
+
+/** Split queued notifications into those to send and the ids whose comment was cancelled. */
+export async function partitionCancelledNotifications<T extends { id: string; data: unknown }>(
+  notifications: T[]
+): Promise<{ validNotifications: T[]; cancelledIds: string[] }> {
+  const commentIdOf = (notification: T): string | undefined => (notification.data as any).commentId || undefined
+  const commentIds = Array.from(new Set(notifications.map(commentIdOf).filter((id): id is string => !!id)))
+
+  const cancelledComments = new Set<string>()
+  if (commentIds.length > 0) {
+    const flags = await getRedis().mget(commentIds.map(id => `comment_cancelled:${id}`))
+    flags.forEach((flag, index) => {
+      if (flag) cancelledComments.add(commentIds[index])
+    })
+  }
+
+  const validNotifications: T[] = []
+  const cancelledIds: string[] = []
+  for (const notification of notifications) {
+    const commentId = commentIdOf(notification)
+    if (commentId && cancelledComments.has(commentId)) {
+      cancelledIds.push(notification.id)
+    } else {
+      validNotifications.push(notification)
+    }
+  }
+
+  return { validNotifications, cancelledIds }
 }
 
 /**
@@ -128,57 +158,69 @@ export function normalizeNotificationDataTimecode(data: any) {
 }
 
 /**
- * Handle notification send with automatic retry logic.
+ * Send one batch of queued notifications and record the outcome on its rows.
  * DRY helper used by both admin and client notification processing.
+ * A failed batch stays queued until each row has used MAX_ATTEMPTS attempts.
  */
 export async function sendNotificationsWithRetry(config: {
   notificationIds: string[]
-  currentAttempts: number
   isClientNotification: boolean
-  onSuccess: () => Promise<void>
+  send: () => Promise<void>
   logPrefix: string
 }): Promise<{ success: boolean; lastError?: string }> {
-  const { notificationIds, currentAttempts, isClientNotification, onSuccess, logPrefix } = config
+  const { notificationIds, isClientNotification, send, logPrefix } = config
+  const attemptsField = isClientNotification ? 'clientAttempts' : 'adminAttempts'
+  const batch = { id: { in: notificationIds } }
+
+  // Counted before sending, so an attempt cut short still uses one up
+  await prisma.notificationQueue.updateMany({
+    where: batch,
+    data: { [attemptsField]: { increment: 1 } }
+  })
 
   let sendSuccess = false
   let lastError: string | undefined
 
   try {
-    await onSuccess()
+    await send()
     sendSuccess = true
   } catch (error) {
     lastError = error instanceof Error ? error.message : 'Unknown error'
     logError(`${logPrefix} Send failed:`, error)
   }
 
-  const now = new Date()
-
   if (sendSuccess) {
     await prisma.notificationQueue.updateMany({
-      where: { id: { in: notificationIds } },
+      where: batch,
       data: {
         [isClientNotification ? 'sentToClients' : 'sentToAdmins']: true,
-        [isClientNotification ? 'clientSentAt' : 'adminSentAt']: now,
+        [isClientNotification ? 'clientSentAt' : 'adminSentAt']: new Date(),
         lastError: null
       }
     })
     logMessage(`${logPrefix} Successfully sent`)
-  } else if (currentAttempts >= MAX_ATTEMPTS) {
-    await prisma.notificationQueue.updateMany({
-      where: { id: { in: notificationIds } },
-      data: {
-        [isClientNotification ? 'clientFailed' : 'adminFailed']: true,
-        lastError: lastError || `Failed after ${MAX_ATTEMPTS} attempts`
-      }
-    })
-    logError(`${logPrefix} Permanently failed after ${MAX_ATTEMPTS} attempts`)
-  } else {
-    await prisma.notificationQueue.updateMany({
-      where: { id: { in: notificationIds } },
-      data: { lastError: lastError || 'Send failed' }
-    })
-    logMessage(`${logPrefix} Will retry (attempt ${currentAttempts}/${MAX_ATTEMPTS})`)
+    return { success: true }
   }
 
-  return { success: sendSuccess, lastError }
+  // Rows of one batch can be on different attempts, so each goes by its own count
+  const exhausted = await prisma.notificationQueue.updateMany({
+    where: { ...batch, [attemptsField]: { gte: MAX_ATTEMPTS } },
+    data: {
+      [isClientNotification ? 'clientFailed' : 'adminFailed']: true,
+      lastError: lastError || `Failed after ${MAX_ATTEMPTS} attempts`
+    }
+  })
+  const retrying = await prisma.notificationQueue.updateMany({
+    where: { ...batch, [attemptsField]: { lt: MAX_ATTEMPTS } },
+    data: { lastError: lastError || 'Send failed' }
+  })
+
+  if (exhausted.count > 0) {
+    logError(`${logPrefix} ${exhausted.count} notification(s) permanently failed after ${MAX_ATTEMPTS} attempts`)
+  }
+  if (retrying.count > 0) {
+    logMessage(`${logPrefix} ${retrying.count} notification(s) will be retried`)
+  }
+
+  return { success: false, lastError }
 }

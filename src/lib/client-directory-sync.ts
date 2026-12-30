@@ -41,16 +41,12 @@ export async function syncRecipientToDirectory(
 
     if (!companyName) return
 
-    // Find or create the company
-    let company = await prisma.clientCompany.findUnique({
-      where: { name: companyName }
+    // Find or create the company; the unique index on `name` settles concurrent syncs
+    const company = await prisma.clientCompany.upsert({
+      where: { name: companyName },
+      create: { name: companyName },
+      update: {}
     })
-
-    if (!company) {
-      company = await prisma.clientCompany.create({
-        data: { name: companyName }
-      })
-    }
 
     const existingContact = await prisma.clientContact.findFirst({
       where: {
@@ -94,7 +90,6 @@ export async function syncRecipientToDirectory(
  * Called when project companyName is updated
  */
 export async function syncCompanyToDirectory(
-  _projectId: string,
   companyName: string | null
 ): Promise<string | null> {
   if (!companyName?.trim()) return null
@@ -102,16 +97,12 @@ export async function syncCompanyToDirectory(
   try {
     const trimmedName = companyName.trim()
 
-    // Find or create the company
-    let company = await prisma.clientCompany.findUnique({
-      where: { name: trimmedName }
+    // Find or create the company; the unique index on `name` settles concurrent syncs
+    const company = await prisma.clientCompany.upsert({
+      where: { name: trimmedName },
+      create: { name: trimmedName },
+      update: {}
     })
-
-    if (!company) {
-      company = await prisma.clientCompany.create({
-        data: { name: trimmedName }
-      })
-    }
 
     return company.id
   } catch (error) {

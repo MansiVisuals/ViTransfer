@@ -66,14 +66,12 @@ sudo chown -R 1000:1000 /podman/vitransfer
 sudo chmod 700 /podman/vitransfer/postgres-data
 
 # 2. Generate secrets
-export POSTGRES_PASSWORD=$(openssl rand -base64 32)
-export REDIS_PASSWORD=$(openssl rand -base64 32)
+export POSTGRES_PASSWORD=$(openssl rand -hex 32)
+export REDIS_PASSWORD=$(openssl rand -hex 32)
 export ENCRYPTION_KEY=$(openssl rand -hex 32)
 export JWT_SECRET=$(openssl rand -hex 32)
 export JWT_REFRESH_SECRET=$(openssl rand -hex 32)
 export SHARE_TOKEN_SECRET=$(openssl rand -hex 32)
-# Optional: set for Cloudflare tunnel deployments
-# export CLOUDFLARE_TUNNEL=true
 
 # Save these somewhere safe!
 echo "POSTGRES_PASSWORD=${POSTGRES_PASSWORD}" > ~/.vitransfer-secrets

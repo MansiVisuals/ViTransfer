@@ -7,7 +7,6 @@ import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { PasswordInput } from '@/components/ui/password-input'
-import { CollapsibleSection } from '@/components/ui/collapsible-section'
 import { ChevronDown, ChevronUp, Plus, Send, Trash2, Save } from 'lucide-react'
 import { apiDelete, apiFetch, apiPatch, apiPost } from '@/lib/api-client'
 import { NOTIFICATION_EVENT_TYPES, type NotificationEventType } from '@/lib/external-notifications/constants'
@@ -27,11 +26,6 @@ interface DestinationRow {
   updatedAt: string
 }
 
-interface ExternalNotificationsSectionProps {
-  show: boolean
-  setShow: (value: boolean) => void
-}
-
 const EVENT_LABEL_KEYS: Record<NotificationEventType, string> = {
   SHARE_ACCESS: 'sharePageAccess',
   ADMIN_ACCESS: 'adminLogin',
@@ -49,10 +43,11 @@ function createDefaultSubscriptions(): Record<NotificationEventType, boolean> {
   }, {} as Record<NotificationEventType, boolean>)
 }
 
-export function ExternalNotificationsContent({ active, showIntro = true }: { active: boolean; showIntro?: boolean }) {
+export function ExternalNotificationsContent({ active }: { active: boolean }) {
   const t = useTranslations('settings.externalNotifications')
   const tc = useTranslations('common')
   const [loading, setLoading] = useState(false)
+  const [creating, setCreating] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [destinations, setDestinations] = useState<DestinationRow[]>([])
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({})
@@ -135,6 +130,7 @@ export function ExternalNotificationsContent({ active, showIntro = true }: { act
   }
 
   const handleCreate = async () => {
+    if (creating) return
     setError(null)
 
     const base: any = {
@@ -157,12 +153,15 @@ export function ExternalNotificationsContent({ active, showIntro = true }: { act
       base.secrets = { botToken: newTelegramBotToken }
     }
 
+    setCreating(true)
     try {
       await apiPost('/api/settings/notifications', base)
       resetNewForm()
       await loadDestinations()
     } catch (err) {
       setError(err instanceof Error ? err.message : t('failedToCreate'))
+    } finally {
+      setCreating(false)
     }
   }
 
@@ -346,12 +345,6 @@ export function ExternalNotificationsContent({ active, showIntro = true }: { act
         </div>
       )}
 
-      {showIntro && (
-        <div className="text-sm text-muted-foreground">
-          {t('configureBelow')}
-        </div>
-      )}
-
       <div className="space-y-4 border p-4 rounded-lg bg-muted/30">
             <div className="flex items-center justify-between gap-3">
               <div>
@@ -406,7 +399,7 @@ export function ExternalNotificationsContent({ active, showIntro = true }: { act
               <Button
                 type="button"
                 onClick={() => void handleCreate()}
-                disabled={loading || !newName.trim()}
+                disabled={loading || creating || !newName.trim()}
                 className="w-full sm:w-auto"
               >
                 <Plus className="w-4 h-4 mr-2" />
@@ -459,22 +452,6 @@ export function ExternalNotificationsContent({ active, showIntro = true }: { act
       </div>
 
     </div>
-  )
-}
-
-export function ExternalNotificationsSection({ show, setShow }: ExternalNotificationsSectionProps) {
-  const t = useTranslations('settings.externalNotifications')
-  return (
-    <CollapsibleSection
-      className="border-border"
-      title={t('title')}
-      description={t('description')}
-      open={show}
-      onOpenChange={setShow}
-      contentClassName="space-y-6 border-t pt-4"
-    >
-      <ExternalNotificationsContent active={show} />
-    </CollapsibleSection>
   )
 }
 

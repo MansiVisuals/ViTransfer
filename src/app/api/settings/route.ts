@@ -3,19 +3,25 @@ import { prisma } from '@/lib/db'
 import { requireApiAdmin } from '@/lib/auth'
 import { encrypt, decrypt } from '@/lib/encryption'
 import { rateLimit } from '@/lib/rate-limit'
-import { isSmtpConfigured } from '@/lib/settings'
-import { getFilePath } from '@/lib/storage'
+import { isSmtpConfigured, invalidateSmtpConfiguredCache } from '@/lib/settings'
 import { flushPendingAdminNotifications } from '@/lib/notifications'
 import { invalidateEmailSettingsCache } from '@/lib/email'
-import { getConfiguredLocale, loadLocaleMessages, SUPPORTED_LOCALES } from '@/i18n/locale'
-import fs from 'fs/promises'
+import { getConfiguredLocale, invalidateConfiguredLocaleCache, loadLocaleMessages, SUPPORTED_LOCALES } from '@/i18n/locale'
+import { isAccentColorKey } from '@/lib/accent-colors'
 import { logError, logMessage } from '@/lib/logging'
+import { safeParseBody } from '@/lib/validation'
 
 export const runtime = 'nodejs'
 
 
 
 export const dynamic = 'force-dynamic'
+
+/** Settings as sent to the admin UI: SMTP password masked, VAPID private key left out. */
+function maskSecrets<T extends { smtpPassword: string | null; vapidPrivateKey: string | null }>(settings: T) {
+  const { vapidPrivateKey: _vapidPrivateKey, ...rest } = settings
+  return { ...rest, smtpPassword: settings.smtpPassword ? '••••••••' : null }
+}
 
 export async function GET(request: NextRequest) {
   const locale = await getConfiguredLocale().catch(() => 'en')
@@ -50,11 +56,7 @@ export async function GET(request: NextRequest) {
       update: {},
     })
 
-    // SECURITY: Never send SMTP password in cleartext — return masked placeholder
-    const maskedSettings = {
-      ...settings,
-      smtpPassword: settings.smtpPassword ? '••••••••' : null,
-    }
+    const maskedSettings = maskSecrets(settings)
 
     // Check SMTP configuration status (reuse centralized helper)
     const smtpConfigured = await isSmtpConfigured()
@@ -83,8 +85,17 @@ export async function PATCH(request: NextRequest) {
     return authResult
   }
 
+  const rateLimitResult = await rateLimit(request, {
+    windowMs: 60 * 1000,
+    maxRequests: 30,
+    message: settingsMessages.tooManyRequestsSlowDown || 'Too many requests. Please slow down.'
+  }, 'settings-write', authResult.id)
+  if (rateLimitResult) return rateLimitResult
+
   try {
-    const body = await request.json()
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data
 
     // Reject prototype pollution attempts
     const bodyKeys = Object.keys(body)
@@ -159,8 +170,7 @@ export async function PATCH(request: NextRequest) {
 
     // SECURITY: Validate accent color
     if (accentColor !== undefined) {
-      const validColors = ['blue', 'purple', 'green', 'orange', 'red', 'pink', 'teal', 'amber', 'stone', 'gold']
-      if (!validColors.includes(accentColor)) {
+      if (!isAccentColorKey(accentColor)) {
         return NextResponse.json(
           { error: settingsMessages.invalidAccentColor || 'Invalid accent color.' },
           { status: 400 }
@@ -179,14 +189,14 @@ export async function PATCH(request: NextRequest) {
       }
     }
 
-    if (brandingLogoPath !== undefined && brandingLogoPath !== null && typeof brandingLogoPath !== 'string') {
+    if (brandingLogoPath !== undefined && brandingLogoPath !== null && brandingLogoPath !== '/api/branding/logo') {
       return NextResponse.json(
         { error: settingsMessages.invalidBrandingLogoPath || 'Invalid branding logo path.' },
         { status: 400 }
       )
     }
 
-    if (brandingFaviconPath !== undefined && brandingFaviconPath !== null && typeof brandingFaviconPath !== 'string') {
+    if (brandingFaviconPath !== undefined && brandingFaviconPath !== null && brandingFaviconPath !== '/api/branding/favicon') {
       return NextResponse.json(
         { error: settingsMessages.invalidBrandingFaviconPath || 'Invalid branding favicon path.' },
         { status: 400 }
@@ -380,16 +390,18 @@ export async function PATCH(request: NextRequest) {
       }
     }
 
+    const passwordProvided = smtpPassword !== undefined && smtpPassword !== '••••••••'
+    const currentSettings = passwordProvided || adminNotificationSchedule !== undefined
+      ? await prisma.settings.findUnique({
+          where: { id: 'default' },
+          select: { smtpPassword: true, adminNotificationSchedule: true },
+        })
+      : null
+
     // Handle SMTP password update - only update if actually changed
     // SECURITY: Skip update if masked placeholder '••••••••' is sent back (password not changed)
     let passwordUpdate: string | null | undefined
-    if (smtpPassword !== undefined && smtpPassword !== '••••••••') {
-      // Get current settings to compare password
-      const currentSettings = await prisma.settings.findUnique({
-        where: { id: 'default' },
-        select: { smtpPassword: true },
-      })
-
+    if (passwordProvided) {
       // Decrypt current password for comparison
       const currentPassword = currentSettings?.smtpPassword ? decrypt(currentSettings.smtpPassword) : null
 
@@ -423,7 +435,7 @@ export async function PATCH(request: NextRequest) {
       brandingFaviconPath,
       emailHeaderStyle,
       smtpServer,
-      smtpPort: smtpPort ? parseInt(smtpPort, 10) : null,
+      smtpPort: smtpPort === undefined ? undefined : (smtpPort ? parseInt(smtpPort, 10) : null),
       smtpUsername,
       smtpFromAddress,
       smtpSecure,
@@ -443,7 +455,7 @@ export async function PATCH(request: NextRequest) {
       autoApproveProject,
       adminNotificationSchedule,
       adminNotificationTime,
-      adminNotificationDay: adminNotificationDay !== undefined ? adminNotificationDay : null,
+      adminNotificationDay,
       defaultUsePreviewForApprovedPlayback,
       defaultAllowClientAssetUpload,
       defaultAllowReverseShare,
@@ -458,14 +470,9 @@ export async function PATCH(request: NextRequest) {
       updateData.smtpPassword = passwordUpdate
     }
 
-    let previousAdminSchedule: string | null = null
-    if (adminNotificationSchedule !== undefined) {
-      const current = await prisma.settings.findUnique({
-        where: { id: 'default' },
-        select: { adminNotificationSchedule: true }
-      })
-      previousAdminSchedule = current?.adminNotificationSchedule || null
-    }
+    const previousAdminSchedule = adminNotificationSchedule !== undefined
+      ? currentSettings?.adminNotificationSchedule || null
+      : null
 
     const settings = await prisma.settings.upsert({
       where: { id: 'default' },
@@ -492,26 +499,15 @@ export async function PATCH(request: NextRequest) {
         maxReverseShareFiles: maxReverseShareFiles !== undefined && maxReverseShareFiles !== null ? Number(maxReverseShareFiles) : 10,
         defaultTimestampDisplay: defaultTimestampDisplay || 'TIMECODE',
         autoApproveProject,
-        adminNotificationSchedule: adminNotificationSchedule || 'IMMEDIATE',
+        adminNotificationSchedule,
         adminNotificationTime,
         adminNotificationDay: adminNotificationDay !== undefined ? adminNotificationDay : null,
       },
     })
 
     invalidateEmailSettingsCache()
-
-    // If accent color changed, invalidate cached default logo PNGs
-    if (accentColor !== undefined) {
-      const defaultCachePrefix = 'branding/default-logo-'
-      const validColors = ['blue', 'purple', 'green', 'orange', 'red', 'pink', 'teal', 'amber', 'stone', 'gold']
-      for (const color of validColors) {
-        try {
-          await fs.unlink(getFilePath(`${defaultCachePrefix}${color}.png`))
-        } catch {
-          // Ignore if file doesn't exist
-        }
-      }
-    }
+    invalidateSmtpConfiguredCache()
+    invalidateConfiguredLocaleCache()
 
     // Flush pending admin notifications when schedule changes
     if (previousAdminSchedule !== null && adminNotificationSchedule !== previousAdminSchedule) {
@@ -522,11 +518,7 @@ export async function PATCH(request: NextRequest) {
       })
     }
 
-    // SECURITY: Never send SMTP password in cleartext — return masked placeholder
-    const maskedSettings = {
-      ...settings,
-      smtpPassword: settings.smtpPassword ? '••••••••' : null,
-    }
+    const maskedSettings = maskSecrets(settings)
 
     return NextResponse.json(maskedSettings)
   } catch (error) {

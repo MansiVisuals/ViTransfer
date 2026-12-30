@@ -3,16 +3,21 @@
  * Kept out of components so it can be reasoned about and tested in isolation.
  */
 
+import { dueDateToLocalDay } from './due-date'
+
 export type DueBucket = 'overdue' | 'thisWeek' | 'thisMonth' | 'later' | 'none'
 
-export type SortKey =
-  | 'updatedDesc'
-  | 'createdDesc'
-  | 'createdAsc'
-  | 'dueAsc'
-  | 'titleAsc'
-  | 'titleDesc'
-  | 'statusPriority'
+const SORT_KEYS = [
+  'updatedDesc',
+  'createdDesc',
+  'createdAsc',
+  'dueAsc',
+  'titleAsc',
+  'titleDesc',
+  'statusPriority',
+] as const
+
+export type SortKey = (typeof SORT_KEYS)[number]
 
 export interface ProjectListItem {
   id: string
@@ -62,8 +67,7 @@ function dueBucketFor(p: ProjectListItem, now: Date = new Date()): DueBucket {
   const isCompleted = p.status === 'APPROVED' || p.status === 'ARCHIVED' || p.status === 'SHARE_ONLY'
 
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
-  const due = new Date(p.dueDate)
-  const dueDay = new Date(due.getFullYear(), due.getMonth(), due.getDate())
+  const dueDay = dueDateToLocalDay(p.dueDate)
   const diffDays = Math.round((dueDay.getTime() - today.getTime()) / 86400000)
 
   if (diffDays < 0) return isCompleted ? 'later' : 'overdue'
@@ -133,6 +137,8 @@ function sortProjects(list: ProjectListItem[], sort: SortKey): ProjectListItem[]
         if (diff !== 0) return diff
         return ts(b.updatedAt) - ts(a.updatedAt)
       })
+    default:
+      return sorted
   }
 }
 
@@ -197,11 +203,25 @@ export function filterStateToParams(f: ProjectsFilterState): URLSearchParams {
   const params = new URLSearchParams()
   if (f.q.trim()) params.set('q', f.q.trim())
   if (f.statuses.size) params.set('status', Array.from(f.statuses).join(','))
-  if (f.clientKeys.size) params.set('client', Array.from(f.clientKeys).join(','))
+  // Client keys can contain commas (company names), so each is encoded before joining
+  if (f.clientKeys.size) params.set('client', Array.from(f.clientKeys).map(encodeURIComponent).join(','))
   if (f.years.size) params.set('year', Array.from(f.years).join(','))
   if (f.dueBuckets.size) params.set('due', Array.from(f.dueBuckets).join(','))
   if (f.sort !== 'updatedDesc') params.set('sort', f.sort)
   return params
+}
+
+function safeDecode(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
+/** The URL and localStorage are untrusted: anything unknown falls back to the default sort. */
+function toSortKey(value: unknown): SortKey {
+  return SORT_KEYS.includes(value as SortKey) ? (value as SortKey) : 'updatedDesc'
 }
 
 export function filterStateFromParams(params: URLSearchParams): ProjectsFilterState {
@@ -209,14 +229,13 @@ export function filterStateFromParams(params: URLSearchParams): ProjectsFilterSt
     const v = params.get(key)
     return new Set(v ? v.split(',').filter(Boolean) : [])
   }
-  const sort = (params.get('sort') as SortKey) || 'updatedDesc'
   return {
     q: params.get('q') || '',
     statuses: splitSet('status'),
-    clientKeys: splitSet('client'),
+    clientKeys: new Set(Array.from(splitSet('client')).map(safeDecode)),
     years: splitSet('year'),
     dueBuckets: splitSet('due') as Set<DueBucket>,
-    sort,
+    sort: toSortKey(params.get('sort')),
   }
 }
 
@@ -248,7 +267,7 @@ export function deserializeFilterState(s: SerializedFilterState): ProjectsFilter
     clientKeys: new Set(s.clientKeys || []),
     years: new Set(s.years || []),
     dueBuckets: new Set(s.dueBuckets || []),
-    sort: s.sort || 'updatedDesc',
+    sort: toSortKey(s.sort),
   }
 }
 

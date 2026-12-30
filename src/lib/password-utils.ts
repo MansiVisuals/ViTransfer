@@ -11,7 +11,7 @@ function getSecureRandomInt(max: number): number {
 /**
  * Generate a secure random password using Web Crypto API.
  * Works in both browser ('use client') and server contexts.
- * Guarantees: 12 characters, at least one letter, one number, one special char.
+ * Guarantees: 12 characters, at least one letter and one number. Special characters may appear.
  */
 export function generateSecurePassword(): string {
   const letters = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz'

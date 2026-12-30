@@ -3,7 +3,7 @@ import { FileStore } from '@tus/file-store'
 import { prisma } from '@/lib/db'
 import { videoQueue, getAssetQueue, getProjectUploadQueue, getPhotoQueue } from '@/lib/queue'
 import { ALL_ALLOWED_EXTENSIONS } from '@/lib/asset-validation'
-import { ALLOWED_PHOTO_TYPES } from '@/lib/file-validation'
+import { ALLOWED_PHOTO_TYPES, FILE_LIMITS, isAllowedUploadExtension, sanitizeContentType } from '@/lib/file-validation'
 import { initStorage, moveFile } from '@/lib/storage'
 import path from 'path'
 import fs from 'fs'
@@ -13,9 +13,57 @@ import { logError, logMessage } from '@/lib/logging'
 import { parseBearerToken, verifyAdminAccessToken, verifyShareToken } from '@/lib/auth'
 import { isS3Mode } from '@/lib/storage'
 import { handleReverseShareUploadNotification } from '@/lib/upload-notifications'
+import { TUS_UPLOAD_DIR, cleanupOrphanedUploads } from '@/lib/upload-cleanup'
 
+const STALE_UPLOAD_SWEEP_INTERVAL_MS = 60 * 60 * 1000
+let lastStaleUploadSweep = 0
 
-const TUS_UPLOAD_DIR = '/tmp/vitransfer-tus-uploads'
+const UPLOAD_HEARTBEAT_INTERVAL_MS = 60 * 60 * 1000
+const UPLOAD_HEARTBEAT_MAX_AGE_MS = 24 * 60 * 60 * 1000
+// TUS upload id -> when its database record was created or last refreshed
+const uploadHeartbeats = new Map<string, number>()
+
+// Partial uploads live on this process's disk, so they are swept from here.
+function sweepStaleUploads() {
+  const now = Date.now()
+  if (now - lastStaleUploadSweep < STALE_UPLOAD_SWEEP_INTERVAL_MS) return
+  lastStaleUploadSweep = now
+  for (const [uploadId, refreshedAt] of uploadHeartbeats) {
+    if (now - refreshedAt > UPLOAD_HEARTBEAT_MAX_AGE_MS) uploadHeartbeats.delete(uploadId)
+  }
+  void cleanupOrphanedUploads().catch((error) => {
+    logError('[UPLOAD] Stale upload sweep failed:', error)
+  })
+}
+
+// Cleanup removes a record whose updatedAt is a day old as abandoned, so a
+// transfer that is still receiving data keeps refreshing it.
+function refreshUploadRecord(uploadId: string) {
+  const refreshedAt = uploadHeartbeats.get(uploadId)
+  if (refreshedAt !== undefined && Date.now() - refreshedAt < UPLOAD_HEARTBEAT_INTERVAL_MS) return
+  void touchUploadRecord(uploadId).catch(() => {
+    // Unknown or already finished upload: the request itself reports that
+  })
+}
+
+async function touchUploadRecord(uploadId: string) {
+  const upload = await tusServer.datastore.getUpload(uploadId)
+  uploadHeartbeats.set(uploadId, Date.now())
+
+  const { videoId, assetId, projectUploadId, photoId } = upload.metadata ?? {}
+  const data = { updatedAt: new Date() }
+
+  if (videoId) {
+    await prisma.video.updateMany({ where: { id: videoId, status: 'UPLOADING' }, data })
+  } else if (assetId) {
+    await prisma.videoAsset.updateMany({ where: { id: assetId, uploadCompletedAt: null }, data })
+  } else if (projectUploadId) {
+    await prisma.projectUpload.updateMany({ where: { id: projectUploadId, uploadCompletedAt: null }, data })
+  } else if (photoId) {
+    await prisma.photo.updateMany({ where: { id: photoId, uploadCompletedAt: null }, data })
+  }
+}
+
 const ABSOLUTE_MAX_UPLOAD_SIZE_BYTES = 1000 * 1024 * 1024 * 1024 // 1000 GB hard safety cap
 
 if (!fs.existsSync(TUS_UPLOAD_DIR)) {
@@ -32,7 +80,13 @@ const tusServer: Server = new Server({
   respectForwardedHeaders: true,
   relativeLocation: true,
 
+  async onIncomingRequest(req, uploadId) {
+    if (req.method === 'PATCH') refreshUploadRecord(uploadId)
+  },
+
   async onUploadCreate(req, upload) {
+    sweepStaleUploads()
+
     try {
       const bearer = parseBearerToken(req as any)
 
@@ -40,6 +94,19 @@ const tusServer: Server = new Server({
         throw {
           status_code: 401,
           body: 'Authentication required'
+        }
+      }
+
+      const videoId = upload.metadata?.videoId as string
+      const assetId = upload.metadata?.assetId as string
+      const projectUploadId = upload.metadata?.projectUploadId as string
+      const photoId = upload.metadata?.photoId as string
+
+      // Exactly one target: ownership is verified for a single record, so a second id would be written unchecked.
+      if ([videoId, assetId, projectUploadId, photoId].filter(Boolean).length !== 1) {
+        throw {
+          status_code: 400,
+          body: 'Exactly one of videoId, assetId, projectUploadId, or photoId is required'
         }
       }
 
@@ -59,7 +126,7 @@ const tusServer: Server = new Server({
         }
 
         // Share tokens can only upload assets or project uploads (not videos)
-        if (!upload.metadata?.assetId && !upload.metadata?.projectUploadId) {
+        if (!assetId && !projectUploadId) {
           throw {
             status_code: 403,
             body: 'Share tokens can only upload assets'
@@ -81,15 +148,19 @@ const tusServer: Server = new Server({
           }
         }
 
-        if (upload.metadata?.projectUploadId) {
+        if (projectUploadId) {
           // Reverse share upload — verify the ProjectUpload record
           const projectUpload = await prisma.projectUpload.findUnique({
-            where: { id: upload.metadata.projectUploadId as string },
-            select: { projectId: true, uploadedBySessionId: true },
+            where: { id: projectUploadId },
+            select: { projectId: true, uploadedBySessionId: true, uploadCompletedAt: true },
           })
 
           if (!projectUpload) {
             throw { status_code: 404, body: 'Upload record not found' }
+          }
+
+          if (projectUpload.uploadCompletedAt) {
+            throw { status_code: 409, body: 'Upload already completed' }
           }
 
           if (projectUpload.projectId !== sharePayload.projectId) {
@@ -111,16 +182,21 @@ const tusServer: Server = new Server({
         } else {
           // Comment attachment upload — verify VideoAsset record
           const asset = await prisma.videoAsset.findUnique({
-            where: { id: upload.metadata.assetId as string },
+            where: { id: assetId },
             select: {
               uploadedBy: true,
               uploadedBySessionId: true,
+              uploadCompletedAt: true,
               video: { select: { projectId: true } },
             },
           })
 
           if (!asset) {
             throw { status_code: 404, body: 'Asset record not found' }
+          }
+
+          if (asset.uploadCompletedAt) {
+            throw { status_code: 409, body: 'Upload already completed' }
           }
 
           if (asset.uploadedBy !== 'client') {
@@ -143,18 +219,6 @@ const tusServer: Server = new Server({
           if (!project?.allowClientAssetUpload || project.photoOnlyShare) {
             throw { status_code: 403, body: 'File attachments are not enabled for this project' }
           }
-        }
-      }
-
-      const videoId = upload.metadata?.videoId as string
-      const assetId = upload.metadata?.assetId as string
-      const projectUploadId = upload.metadata?.projectUploadId as string
-      const photoId = upload.metadata?.photoId as string
-
-      if (!videoId && !assetId && !projectUploadId && !photoId) {
-        throw {
-          status_code: 400,
-          body: 'Missing required metadata: videoId, assetId, projectUploadId, or photoId'
         }
       }
 
@@ -271,6 +335,8 @@ const tusServer: Server = new Server({
         }
       }
 
+      uploadHeartbeats.set(upload.id, Date.now())
+
       return { metadata: upload.metadata }
     } catch (error) {
       logError('[UPLOAD] Error in onUploadCreate:', error)
@@ -285,13 +351,15 @@ const tusServer: Server = new Server({
     const projectUploadId = upload.metadata?.projectUploadId as string
     const photoId = upload.metadata?.photoId as string
 
+    uploadHeartbeats.delete(upload.id)
+
     try {
       if (videoId) {
-        return await handleVideoUploadFinish(tusFilePath, upload, videoId, tusServer)
+        return await handleVideoUploadFinish(tusFilePath, upload, videoId)
       } else if (assetId) {
-        return await handleAssetUploadFinish(tusFilePath, upload, assetId, tusServer)
+        return await handleAssetUploadFinish(tusFilePath, upload, assetId)
       } else if (projectUploadId) {
-        return await handleProjectUploadFinish(tusFilePath, upload, projectUploadId, tusServer)
+        return await handleProjectUploadFinish(tusFilePath, upload, projectUploadId)
       } else if (photoId) {
         return await handlePhotoUploadFinish(tusFilePath, upload, photoId)
       } else {
@@ -311,7 +379,7 @@ const tusServer: Server = new Server({
   }
 })
 
-async function handleVideoUploadFinish(tusFilePath: string, upload: any, videoId: string, tusServer: any) {
+async function handleVideoUploadFinish(tusFilePath: string, upload: any, videoId: string) {
   const video = await prisma.video.findUnique({
     where: { id: videoId }
   })
@@ -324,13 +392,10 @@ async function handleVideoUploadFinish(tusFilePath: string, upload: any, videoId
 
   const fileSize = await verifyUploadedFile(tusFilePath, upload.size)
 
-  await validateVideoFile(tusFilePath, upload.metadata?.filename as string)
+  await assertAllowedExtension(tusFilePath, video.originalStoragePath, FILE_LIMITS.ALLOWED_EXTENSIONS)
 
   await initStorage()
 
-  // Move the completed TUS temp file into final storage. In FS mode this is
-  // an O(1) fs.rename when /tmp and STORAGE_ROOT share a filesystem (typical
-  // Docker setup) — much faster than the previous re-streaming copy.
   await moveFile(
     tusFilePath,
     video.originalStoragePath,
@@ -362,7 +427,7 @@ async function handleVideoUploadFinish(tusFilePath: string, upload: any, videoId
   return {}
 }
 
-async function handleAssetUploadFinish(tusFilePath: string, upload: any, assetId: string, tusServer: any) {
+async function handleAssetUploadFinish(tusFilePath: string, upload: any, assetId: string) {
   const asset = await prisma.videoAsset.findUnique({
     where: { id: assetId }
   })
@@ -375,11 +440,11 @@ async function handleAssetUploadFinish(tusFilePath: string, upload: any, assetId
 
   const fileSize = await verifyUploadedFile(tusFilePath, upload.size)
 
-  await validateUploadedAssetFile(tusFilePath, upload.metadata?.filename as string)
+  await assertAllowedExtension(tusFilePath, asset.storagePath, ALL_ALLOWED_EXTENSIONS, upload.metadata?.filename)
 
   await initStorage()
 
-  const actualFileType = upload.metadata?.filetype as string || 'application/octet-stream'
+  const actualFileType = sanitizeContentType(upload.metadata?.filetype)
   await moveFile(tusFilePath, asset.storagePath, fileSize, actualFileType)
 
   await prisma.videoAsset.update({
@@ -406,7 +471,7 @@ async function handleAssetUploadFinish(tusFilePath: string, upload: any, assetId
   return {}
 }
 
-async function handleProjectUploadFinish(tusFilePath: string, upload: any, projectUploadId: string, tusServer: any) {
+async function handleProjectUploadFinish(tusFilePath: string, upload: any, projectUploadId: string) {
   const projectUpload = await prisma.projectUpload.findUnique({
     where: { id: projectUploadId }
   })
@@ -419,11 +484,11 @@ async function handleProjectUploadFinish(tusFilePath: string, upload: any, proje
 
   const fileSize = await verifyUploadedFile(tusFilePath, upload.size)
 
-  await validateUploadedAssetFile(tusFilePath, upload.metadata?.filename as string)
+  await assertAllowedExtension(tusFilePath, projectUpload.storagePath, ALL_ALLOWED_EXTENSIONS)
 
   await initStorage()
 
-  const actualFileType = upload.metadata?.filetype as string || 'application/octet-stream'
+  const actualFileType = sanitizeContentType(upload.metadata?.filetype)
   await moveFile(tusFilePath, projectUpload.storagePath, fileSize, actualFileType)
 
   await prisma.projectUpload.update({
@@ -471,11 +536,11 @@ async function handlePhotoUploadFinish(tusFilePath: string, upload: any, photoId
 
   const fileSize = await verifyUploadedFile(tusFilePath, upload.size)
 
-  await validateUploadedPhotoFile(tusFilePath, upload.metadata?.filename as string)
+  await assertAllowedExtension(tusFilePath, photo.storagePath, ALLOWED_PHOTO_TYPES.extensions)
 
   await initStorage()
 
-  const actualFileType = upload.metadata?.filetype as string || 'application/octet-stream'
+  const actualFileType = sanitizeContentType(upload.metadata?.filetype)
   await moveFile(tusFilePath, photo.storagePath, fileSize, actualFileType)
 
   await prisma.photo.update({
@@ -501,12 +566,12 @@ async function handlePhotoUploadFinish(tusFilePath: string, upload: any, photoId
 }
 
 async function verifyUploadedFile(tusFilePath: string, expectedSize?: number): Promise<number> {
-  if (!fs.existsSync(tusFilePath)) {
+  let fileSize: number
+  try {
+    fileSize = (await fs.promises.stat(tusFilePath)).size
+  } catch {
     throw new Error('Uploaded file not found on disk')
   }
-
-  const fileStats = fs.statSync(tusFilePath)
-  const fileSize = fileStats.size
 
   if (expectedSize && fileSize !== expectedSize) {
     await cleanupTUSFile(tusFilePath)
@@ -519,69 +584,27 @@ async function verifyUploadedFile(tusFilePath: string, expectedSize?: number): P
   return fileSize
 }
 
-async function validateVideoFile(tusFilePath: string, filename?: string) {
-  // Validate file extension
-  if (filename) {
-    const ext = filename.toLowerCase().slice(filename.lastIndexOf('.'))
-    const allowedExtensions = ['.mp4', '.mov', '.avi', '.webm', '.mkv']
-
-    if (!allowedExtensions.includes(ext)) {
-      await cleanupTUSFile(tusFilePath)
-      throw new Error(
-        `Invalid file extension: ${ext}. Allowed video formats: ${allowedExtensions.join(', ')}`
-      )
-    }
+// The filename in the upload metadata is client input and names nothing on disk,
+// so the check is on the stored name. Only assets pass `declaredName`.
+async function assertAllowedExtension(
+  tusFilePath: string,
+  storagePath: string,
+  allowedExtensions: string[],
+  declaredName?: unknown
+) {
+  if (!isAllowedUploadExtension(storagePath, allowedExtensions, declaredName)) {
+    await cleanupTUSFile(tusFilePath)
+    throw new Error(
+      `Invalid file extension: ${path.extname(storagePath).toLowerCase()}. Allowed: ${allowedExtensions.join(', ')}`
+    )
   }
-
-  // NOTE: Magic byte validation is performed in the video-processor worker
-  // This ensures proper file content validation happens during processing
-  // without causing Next.js build issues with the file-type ESM module
-  logMessage(`[UPLOAD] File extension validation passed, magic byte check will run in worker`)
-}
-
-async function validateUploadedAssetFile(tusFilePath: string, filename?: string) {
-  // Validate file extension
-  if (filename) {
-    const ext = filename.toLowerCase().slice(filename.lastIndexOf('.'))
-    if (!ALL_ALLOWED_EXTENSIONS.includes(ext)) {
-      await cleanupTUSFile(tusFilePath)
-      throw new Error(
-        `Invalid file extension: ${ext}. Allowed: ${ALL_ALLOWED_EXTENSIONS.join(', ')}`
-      )
-    }
-  }
-
-  // NOTE: Magic byte validation is performed in the asset-processor worker
-  // This ensures proper file content validation happens during processing
-  // without causing Next.js build issues with the file-type ESM module
-  logMessage(`[UPLOAD] Asset extension validation passed, magic byte check will run in worker`)
-}
-
-async function validateUploadedPhotoFile(tusFilePath: string, filename?: string) {
-  if (filename) {
-    const ext = filename.toLowerCase().slice(filename.lastIndexOf('.'))
-    if (!ALLOWED_PHOTO_TYPES.extensions.includes(ext)) {
-      await cleanupTUSFile(tusFilePath)
-      throw new Error(
-        `Invalid file extension: ${ext}. Allowed: ${ALLOWED_PHOTO_TYPES.extensions.join(', ')}`
-      )
-    }
-  }
-
-  // NOTE: Magic byte validation is performed in the photo-processor worker
-  logMessage(`[UPLOAD] Photo extension validation passed, magic byte check will run in worker`)
 }
 
 async function cleanupTUSFile(tusFilePath: string) {
   // Used on error paths where the temp file may still exist.
   try {
-    if (fs.existsSync(tusFilePath)) {
-      fs.unlinkSync(tusFilePath)
-    }
-    const metadataPath = `${tusFilePath}.json`
-    if (fs.existsSync(metadataPath)) {
-      fs.unlinkSync(metadataPath)
-    }
+    await fs.promises.rm(tusFilePath, { force: true })
+    await fs.promises.rm(`${tusFilePath}.json`, { force: true })
   } catch (cleanupErr) {
     logError('[UPLOAD] Failed to cleanup TUS files:', cleanupErr)
   }
@@ -591,10 +614,7 @@ async function cleanupTUSMetadata(tusFilePath: string) {
   // Used on success paths after moveFile() has already moved/uploaded the
   // data file. Only the .json sidecar (TUS bookkeeping) remains.
   try {
-    const metadataPath = `${tusFilePath}.json`
-    if (fs.existsSync(metadataPath)) {
-      fs.unlinkSync(metadataPath)
-    }
+    await fs.promises.rm(`${tusFilePath}.json`, { force: true })
   } catch (cleanupErr) {
     logError('[UPLOAD] Failed to cleanup TUS metadata:', cleanupErr)
   }
@@ -617,7 +637,6 @@ async function markVideoAsError(videoId: string, error: any) {
 export const config = {
   api: {
     bodyParser: false,
-    sizeLimit: '1000mb',
     responseLimit: false,
   },
   maxDuration: 3600,

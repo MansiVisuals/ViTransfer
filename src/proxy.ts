@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server'
 import type { NextRequest } from 'next/server'
+import { DEFAULT_RETURN_PATH, isSafeReturnPath } from '@/lib/return-url'
 
 const DANGEROUS_PROTOCOL = /^(javascript|data|vbscript):/i
 
@@ -9,8 +10,8 @@ export async function proxy(request: NextRequest) {
   // Sanitize returnUrl on the login page
   if (url.pathname === '/login') {
     const returnUrl = url.searchParams.get('returnUrl')
-    if (returnUrl && (!returnUrl.startsWith('/') || returnUrl.startsWith('//'))) {
-      url.searchParams.set('returnUrl', '/admin/projects')
+    if (returnUrl && !isSafeReturnPath(returnUrl)) {
+      url.searchParams.set('returnUrl', DEFAULT_RETURN_PATH)
       return NextResponse.redirect(url)
     }
   }
@@ -42,8 +43,6 @@ export async function proxy(request: NextRequest) {
     "'self'",
     'blob:',
     s3Origin,
-    'https://ko-fi.com',
-    'https://storage.ko-fi.com',
     'https://cloudflareinsights.com',
   ].filter(Boolean).join(' ')
 
@@ -52,7 +51,7 @@ export async function proxy(request: NextRequest) {
     `script-src 'self' 'nonce-${nonce}' https://static.cloudflareinsights.com`,
     "script-src-attr 'none'",
     "style-src 'self' 'unsafe-inline'",
-    `img-src 'self' data: blob: https://storage.ko-fi.com https://*.ko-fi.com${s3Origin ? ` ${s3Origin}` : ''}`,
+    `img-src 'self' data: blob:${s3Origin ? ` ${s3Origin}` : ''}`,
     "font-src 'self' data:",
     `connect-src ${connectSrc}`,
     `media-src 'self' blob:${s3Origin ? ` ${s3Origin}` : ''}`,

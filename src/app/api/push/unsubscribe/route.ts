@@ -4,6 +4,7 @@ import { requireApiAdmin } from '@/lib/auth'
 import { rateLimit } from '@/lib/rate-limit'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
+import { safeParseBody } from '@/lib/validation'
 
 
 export const runtime = 'nodejs'
@@ -33,8 +34,10 @@ export async function POST(request: NextRequest) {
   if (rateLimitResult) return rateLimitResult
 
   try {
-    const body = await request.json()
-    const { endpoint, subscriptionId } = body
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data
+    const { endpoint, subscriptionId } = body ?? {}
 
     // Support unsubscribe by endpoint or subscriptionId
     if (!endpoint && !subscriptionId) {

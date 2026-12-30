@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import { Card, CardContent, CardHeader, CardTitle } from './ui/card'
 import { Button } from './ui/button'
 import { ChevronDown, ChevronUp, Video, CheckCircle2, Loader2, Pencil, Trash2, Upload } from 'lucide-react'
@@ -10,7 +10,6 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from './ui/dialog'
 import { InlineEdit } from './InlineEdit'
 import { VideoUploadModal } from './VideoUploadModal'
 import { cn } from '@/lib/utils'
-import { useRouter } from 'next/navigation'
 import { apiPatch, apiFetch, apiDelete } from '@/lib/api-client'
 import { FILE_LIMITS } from '@/lib/file-validation'
 import { entryToFiles } from '@/lib/drop-entries'
@@ -25,8 +24,6 @@ interface AdminVideoManagerProps {
   projectId: string
   videos: any[]
   projectStatus: string
-  restrictToLatestVersion?: boolean
-  companyName?: string
   onRefresh?: () => void
   sortMode?: 'status' | 'alphabetical'
   maxRevisions?: number
@@ -37,26 +34,23 @@ export default function AdminVideoManager({
   projectId,
   videos,
   projectStatus,
-  restrictToLatestVersion: _restrictToLatestVersion = false,
-  companyName: _companyName = 'Studio',
   onRefresh,
   sortMode = 'alphabetical',
   maxRevisions,
   enableRevisions
 }: AdminVideoManagerProps) {
   const t = useTranslations('videos')
-  const tc = useTranslations('common')
-  const router = useRouter()
 
-  // Group videos by name
-  const videoGroups = videos.reduce((acc: Record<string, any[]>, video) => {
+  // Group videos by name. The arrays keep their identity until the videos change,
+  // so they must not be sorted in place.
+  const videoGroups = useMemo(() => videos.reduce((acc: Record<string, any[]>, video) => {
     const name = video.name
     if (!acc[name]) {
       acc[name] = []
     }
     acc[name].push(video)
     return acc
-  }, {})
+  }, {}), [videos])
 
   // Only allow one video expanded at a time - default collapsed
   const [expandedGroup, setExpandedGroup] = useState<string | null>(null)
@@ -71,46 +65,71 @@ export default function AdminVideoManager({
   const [preview, setPreview] = useState<{ name: string; label: string; token: string } | null>(null)
   const [thumbnails, setThumbnails] = useState<Record<string, string>>({})
   const [sessionId] = useState<string>(() => `admin:${Date.now()}`)
+  // Groups whose new-version upload or asset queue is still running, keyed `video:<name>` / `assets:<name>`
+  const [activeUploads, setActiveUploads] = useState<Set<string>>(new Set())
 
-  // Fetch a thumbnail per video group (latest version that has one)
+  const setUploadActive = useCallback((key: string, active: boolean) => {
+    setActiveUploads(prev => {
+      if (prev.has(key) === active) return prev
+      const next = new Set(prev)
+      if (active) {
+        next.add(key)
+      } else {
+        next.delete(key)
+      }
+      return next
+    })
+  }, [])
+
+  // One [group, videoId, thumbnailPath] per group: the latest version that has a thumbnail.
+  // Serialized so a refetch that changes nothing here does not mint tokens again.
+  const thumbnailTargetsKey = useMemo(() => JSON.stringify(
+    Object.entries(videoGroups).flatMap(([name, groupVideos]) => {
+      const videoWithThumb = [...groupVideos]
+        .sort((a, b) => b.version - a.version)
+        .find(v => v.thumbnailPath)
+      return videoWithThumb ? [[name, videoWithThumb.id, videoWithThumb.thumbnailPath]] : []
+    })
+  ), [videoGroups])
+
+  // Fetch a thumbnail per video group
   useEffect(() => {
     let cancelled = false
+    const targets: Array<[string, string, string]> = JSON.parse(thumbnailTargetsKey)
 
     const fetchThumbnails = async () => {
-      const groups = videos.reduce((acc: Record<string, any[]>, video) => {
-        ;(acc[video.name] = acc[video.name] || []).push(video)
-        return acc
-      }, {})
-
       const entries = await Promise.all(
-        Object.entries(groups).map(async ([name, groupVideos]) => {
-          const videoWithThumb = [...(groupVideos as any[])]
-            .sort((a, b) => b.version - a.version)
-            .find(v => v.thumbnailPath)
-          if (!videoWithThumb) return null
-
+        targets.map(async ([name, videoId]): Promise<[string, string | null]> => {
           try {
             const res = await apiFetch(
-              `/api/admin/video-token?videoId=${videoWithThumb.id}&projectId=${projectId}&quality=thumbnail&sessionId=${sessionId}`,
+              `/api/admin/video-token?videoId=${videoId}&projectId=${projectId}&quality=thumbnail&sessionId=${sessionId}`,
               { cache: 'no-store' }
             )
-            if (!res.ok) return null
+            if (!res.ok) return [name, null]
             const data = await res.json()
-            return data.token ? ([name, `/api/content/${data.token}`] as const) : null
+            return [name, data.token ? `/api/content/${data.token}` : null]
           } catch {
-            return null
+            return [name, null]
           }
         })
       )
 
-      if (!cancelled) {
-        setThumbnails(Object.fromEntries(entries.filter(Boolean) as Array<readonly [string, string]>))
-      }
+      if (cancelled) return
+
+      // A failed request keeps the thumbnail the group already had
+      setThumbnails(prev => {
+        const next: Record<string, string> = {}
+        for (const [name, url] of entries) {
+          const resolved = url ?? prev[name]
+          if (resolved) next[name] = resolved
+        }
+        return next
+      })
     }
 
     fetchThumbnails()
     return () => { cancelled = true }
-  }, [videos, projectId, sessionId])
+  }, [thumbnailTargetsKey, projectId, sessionId])
 
   // Handle upload completion from modal - refresh to show processing inline
   const handleUploadComplete = () => {
@@ -149,12 +168,12 @@ export default function AdminVideoManager({
       for (const video of videoGroups[groupName]) {
         await apiDelete(`/api/videos/${video.id}`)
       }
-      router.refresh()
-      onRefresh?.()
     } catch {
       alert(t('deleteGroupFailed'))
     } finally {
       setDeletingGroup(null)
+      // Also after a failure: versions deleted before it are gone
+      onRefresh?.()
     }
   }
 
@@ -241,7 +260,6 @@ export default function AdminVideoManager({
         setEditGroupValue('')
         // Refresh in background
         onRefresh?.()
-        router.refresh()
       })
       .catch(() => {
         alert(t('failedToUpdateName'))
@@ -309,7 +327,8 @@ export default function AdminVideoManager({
       {sortedGroupNames.map((groupName) => {
         const groupVideos = videoGroups[groupName]
         const isExpanded = expandedGroup === groupName
-        const latestVideo = groupVideos.sort((a, b) => b.version - a.version)[0]
+        const latestVideo = groupVideos.reduce((latest, v) => (v.version > latest.version ? v : latest))
+        const hasActiveUpload = activeUploads.has(`video:${groupName}`) || activeUploads.has(`assets:${groupName}`)
         const approvedCount = groupVideos.filter(v => v.approved).length
         const hasApprovedVideos = approvedCount > 0
         const processingCount = groupVideos.filter(v => v.status === 'PROCESSING').length
@@ -417,6 +436,12 @@ export default function AdminVideoManager({
                             {errorCount} {t('error')}
                           </span>
                         )}
+                        {hasActiveUpload && !isExpanded && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium bg-primary-visible text-primary border border-primary-visible flex-shrink-0">
+                            <div className="animate-spin rounded-full h-2.5 w-2.5 border-b border-primary"></div>
+                            {t('uploading')}
+                          </span>
+                        )}
                       </>
                     )}
                   </div>
@@ -439,8 +464,9 @@ export default function AdminVideoManager({
               </div>
             </CardHeader>
 
-            {isExpanded && (
-              <CardContent className="border-t border-border pt-0 px-3 sm:px-6 space-y-4">
+            {/* A collapsed group with a running upload stays mounted, hidden, so the upload keeps its state and controls */}
+            {(isExpanded || hasActiveUpload) && (
+              <CardContent className={cn('border-t border-border pt-0 px-3 sm:px-6 space-y-4', !isExpanded && 'hidden')}>
                 {/* Upload new version for this video */}
                 {projectStatus !== 'APPROVED' && (
                   <div className="mt-4">
@@ -449,6 +475,7 @@ export default function AdminVideoManager({
                       projectId={projectId}
                       videoName={groupName}
                       onUploadComplete={handleUploadComplete}
+                      onActiveChange={(active) => setUploadActive(`video:${groupName}`, active)}
                     />
                   </div>
                 )}
@@ -457,19 +484,9 @@ export default function AdminVideoManager({
                 <div className="mt-5">
                   <h4 className="text-sm font-medium mb-3">{t('allVersions')}</h4>
                   <VideoList
-                    videos={groupVideos.sort((a, b) => {
-                      if (sortMode === 'alphabetical') {
-                        // Alphabetical by version label
-                        return a.versionLabel.localeCompare(b.versionLabel)
-                      } else {
-                        // Status sorting: approved first, then by version descending
-                        if (a.approved !== b.approved) {
-                          return a.approved ? -1 : 1
-                        }
-                        return b.version - a.version
-                      }
-                    })}
+                    videos={groupVideos}
                     onRefresh={onRefresh}
+                    onUploadActivityChange={(active) => setUploadActive(`assets:${groupName}`, active)}
                   />
                 </div>
               </CardContent>

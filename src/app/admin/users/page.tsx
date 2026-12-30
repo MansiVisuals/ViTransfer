@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useState, useCallback, useRef } from 'react'
 import { useTranslations } from 'next-intl'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -9,6 +9,8 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, Di
 import { Users, UserPlus, Edit, Trash2, Mail, User, Search, RefreshCw, AlertCircle, Eye, EyeOff, Copy, Check, KeyRound, Fingerprint, Plus } from 'lucide-react'
 import { formatDate } from '@/lib/utils'
 import { apiDelete, apiFetch, apiPost, apiPatch } from '@/lib/api-client'
+import { copyToClipboard } from '@/lib/clipboard'
+import { useAuth } from '@/components/AuthProvider'
 import { PasswordRequirements } from '@/components/PasswordRequirements'
 import { startRegistration } from '@simplewebauthn/browser'
 import type { PublicKeyCredentialCreationOptionsJSON } from '@simplewebauthn/browser'
@@ -26,10 +28,11 @@ interface UserData {
 export default function UsersPage() {
   const t = useTranslations('users')
   const tc = useTranslations('common')
+  const { user: loggedInUser } = useAuth()
   const [users, setUsers] = useState<UserData[]>([])
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState('')
   const [searchQuery, setSearchQuery] = useState('')
-  const [loggedInUser, setLoggedInUser] = useState<UserData | null>(null)
 
   // Modal states
   const [showAddUserModal, setShowAddUserModal] = useState(false)
@@ -82,24 +85,13 @@ export default function UsersPage() {
       if (!res.ok) throw new Error('Failed to fetch users')
       const data = await res.json()
       setUsers(data.users)
+      setLoadError('')
     } catch (err) {
-      setError(t('failedToLoadUsers'))
+      setLoadError(t('failedToLoadUsers'))
     } finally {
       setLoading(false)
     }
   }, [t])
-
-  const fetchLoggedInUser = useCallback(async () => {
-    try {
-      const res = await apiFetch('/api/auth/session')
-      if (res.ok) {
-        const data = await res.json()
-        setLoggedInUser(data.user)
-      }
-    } catch (err) {
-      // Silently fail
-    }
-  }, [])
 
   const fetchPasskeyStatus = useCallback(async () => {
     try {
@@ -113,23 +105,28 @@ export default function UsersPage() {
     }
   }, [])
 
+  // Only the latest request may fill the list, so one user's passkeys never show under another
+  const passkeyRequestRef = useRef(0)
+
   const fetchPasskeys = useCallback(async (userId: string) => {
+    const requestId = ++passkeyRequestRef.current
     try {
       const res = await apiFetch(`/api/auth/passkey/list?userId=${userId}`)
-      if (res.ok) {
-        const data = await res.json()
-        setPasskeys(data.passkeys || [])
+      const data = res.ok ? await res.json() : null
+      if (requestId === passkeyRequestRef.current) {
+        setPasskeys(data?.passkeys || [])
       }
     } catch (err) {
-      // Silently fail
+      if (requestId === passkeyRequestRef.current) {
+        setPasskeys([])
+      }
     }
   }, [])
 
   useEffect(() => {
     fetchUsers()
-    fetchLoggedInUser()
     fetchPasskeyStatus()
-  }, [fetchUsers, fetchLoggedInUser, fetchPasskeyStatus])
+  }, [fetchUsers, fetchPasskeyStatus])
 
   // Filter users by search
   const filteredUsers = users.filter(user => {
@@ -184,7 +181,7 @@ export default function UsersPage() {
   }
 
   const copyPassword = async (password: string) => {
-    await navigator.clipboard.writeText(password)
+    if (!(await copyToClipboard(password))) return
     setCopiedPassword(true)
     setTimeout(() => setCopiedPassword(false), 2000)
   }
@@ -302,6 +299,7 @@ export default function UsersPage() {
   function openPasskeyModal(user: UserData) {
     setEditingUser(user)
     setError('')
+    setPasskeys([])
     fetchPasskeys(user.id)
     setShowPasskeyModal(true)
   }
@@ -426,8 +424,15 @@ export default function UsersPage() {
           </div>
         </div>
 
+        {loadError && (
+          <div className="mb-4 p-3 bg-destructive/10 border border-destructive/20 rounded-md flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-destructive flex-shrink-0" />
+            <span className="text-sm text-destructive">{loadError}</span>
+          </div>
+        )}
+
         {/* Users List */}
-        {filteredUsers.length === 0 ? (
+        {loadError && users.length === 0 ? null : filteredUsers.length === 0 ? (
           <div className="text-center py-12 text-muted-foreground">
             <Users className="w-12 h-12 mx-auto mb-4 opacity-50" />
             <p className="font-medium">{t('noUsers')}</p>

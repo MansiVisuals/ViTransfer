@@ -7,10 +7,9 @@ import { useTranslations } from 'next-intl'
 interface ProjectsSearchBarProps {
   value: string
   onChange: (value: string) => void
-  placeholder?: string
 }
 
-export default function ProjectsSearchBar({ value, onChange, placeholder }: ProjectsSearchBarProps) {
+export default function ProjectsSearchBar({ value, onChange }: ProjectsSearchBarProps) {
   const t = useTranslations('projects')
   return (
     <div className="relative flex-1 min-w-0 max-w-sm">
@@ -19,7 +18,7 @@ export default function ProjectsSearchBar({ value, onChange, placeholder }: Proj
         type="text"
         value={value}
         onChange={(e) => onChange(e.target.value)}
-        placeholder={placeholder || t('searchPlaceholder')}
+        placeholder={t('searchPlaceholder')}
         className="h-9 pl-8 pr-8 text-sm"
       />
       {value && (

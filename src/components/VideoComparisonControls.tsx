@@ -3,18 +3,7 @@
 import { useState, useRef, useCallback, useEffect } from 'react'
 import { useTranslations } from 'next-intl'
 import { Play, Pause, SkipBack, SkipForward, Columns2, SplitSquareHorizontal } from 'lucide-react'
-import { secondsToTimecode, formatCommentTimestamp } from '@/lib/timecode'
-
-function formatTimeWithMode(
-  seconds: number,
-  fps: number,
-  videoDurationSeconds: number,
-  mode: 'TIMECODE' | 'AUTO'
-): string {
-  if (!seconds || isNaN(seconds) || !isFinite(seconds)) return mode === 'TIMECODE' ? '00:00:00:00' : '0:00'
-  const timecode = secondsToTimecode(seconds, fps)
-  return formatCommentTimestamp({ timecode, fps, videoDurationSeconds, mode })
-}
+import { formatTimeWithMode } from '@/lib/timecode'
 
 interface VideoComparisonControlsProps {
   videoDuration: number
@@ -52,18 +41,14 @@ export default function VideoComparisonControls({
 
   const progress = videoDuration > 0 ? (currentTime / videoDuration) * 100 : 0
 
-  const handleTimelineClick = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+  const handleTimelineMouseDown = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    setIsDragging(true)
     if (!timelineRef.current || !videoDuration) return
     const rect = timelineRef.current.getBoundingClientRect()
     const x = e.clientX - rect.left
     const percentage = Math.max(0, Math.min(1, x / rect.width))
     onSeek(percentage * videoDuration)
   }, [videoDuration, onSeek])
-
-  const handleTimelineMouseDown = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
-    setIsDragging(true)
-    handleTimelineClick(e)
-  }, [handleTimelineClick])
 
   const handleTimelineTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
     if (!timelineRef.current || !videoDuration) return
@@ -119,7 +104,6 @@ export default function VideoComparisonControls({
           ref={timelineRef}
           className="relative h-8 sm:h-10 group cursor-pointer touch-none"
           onMouseDown={handleTimelineMouseDown}
-          onClick={handleTimelineClick}
           onMouseMove={handleTimelineMouseMove}
           onMouseLeave={handleTimelineMouseLeave}
           onTouchStart={handleTimelineTouchStart}
@@ -174,8 +158,8 @@ export default function VideoComparisonControls({
           <button
             onClick={onPlayPause}
             className="p-2.5 sm:p-3 hover:bg-white/10 active:bg-white/20 rounded-lg transition-colors touch-manipulation"
-            aria-label={isPlaying ? t('decreaseSpeed') : t('playPause')}
-            title={(isPlaying ? t('decreaseSpeed') : t('playPause')) + ' (Ctrl+Space)'}
+            aria-label={isPlaying ? t('pause') : t('playPause')}
+            title={(isPlaying ? t('pause') : t('playPause')) + ' (Ctrl+Space)'}
           >
             {isPlaying ? (
               <Pause className="w-5 h-5 sm:w-6 sm:h-6 text-white fill-white" />

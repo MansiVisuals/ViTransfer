@@ -6,7 +6,8 @@ import { Download, FileIcon, Loader2 } from 'lucide-react'
 import { Button } from './ui/button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from './ui/dialog'
 import { formatFileSize } from '@/lib/utils'
-import { getAccessToken } from '@/lib/token-store'
+import { formatAssetCategory } from '@/lib/asset-validation'
+import { triggerDownload } from '@/lib/trigger-download'
 
 interface VideoAsset {
   id: string
@@ -24,7 +25,6 @@ interface VideoAssetDownloadModalProps {
   onClose: () => void
   isOpen: boolean
   shareToken?: string | null
-  isAdmin?: boolean
 }
 
 export function VideoAssetDownloadModal({
@@ -34,7 +34,6 @@ export function VideoAssetDownloadModal({
   onClose,
   isOpen,
   shareToken = null,
-  isAdmin = false,
 }: VideoAssetDownloadModalProps) {
   const t = useTranslations('videos')
   const tc = useTranslations('common')
@@ -50,7 +49,7 @@ export function VideoAssetDownloadModal({
       setLoading(true)
       setError(null)
 
-      const headers = buildAuthHeaders(shareToken, isAdmin)
+      const headers = buildAuthHeaders(shareToken)
       const response = await fetch(`/api/videos/${videoId}/assets`, {
         headers,
       })
@@ -65,7 +64,7 @@ export function VideoAssetDownloadModal({
     } finally {
       setLoading(false)
     }
-  }, [videoId, shareToken, isAdmin, t])
+  }, [videoId, shareToken, t])
 
   useEffect(() => {
     if (isOpen) {
@@ -98,7 +97,7 @@ export function VideoAssetDownloadModal({
       // Use token-based download for everyone (instant, no memory loading)
       const response = await fetch(`/api/videos/${videoId}/assets/${assetId}/download-token`, {
         method: 'POST',
-        headers: buildAuthHeaders(shareToken, isAdmin),
+        headers: buildAuthHeaders(shareToken),
       })
 
       if (!response.ok) {
@@ -120,7 +119,7 @@ export function VideoAssetDownloadModal({
       // Use token-based download for everyone (instant, no memory loading)
       const response = await fetch(`/api/videos/${videoId}/download-token`, {
         method: 'POST',
-        headers: buildAuthHeaders(shareToken, isAdmin),
+        headers: buildAuthHeaders(shareToken),
       })
 
       if (!response.ok) {
@@ -147,7 +146,7 @@ export function VideoAssetDownloadModal({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...buildAuthHeaders(shareToken, isAdmin),
+          ...buildAuthHeaders(shareToken),
         },
         body: JSON.stringify({
           assetIds: Array.from(selectedAssets),
@@ -160,8 +159,6 @@ export function VideoAssetDownloadModal({
       }
 
       const { url: downloadUrl } = await response.json()
-
-      // Direct download via window.open (streaming, non-blocking, supports multiple simultaneous downloads)
       triggerDownload(downloadUrl)
 
       // Close modal shortly after initiating download
@@ -186,7 +183,7 @@ export function VideoAssetDownloadModal({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...buildAuthHeaders(shareToken, isAdmin),
+          ...buildAuthHeaders(shareToken),
         },
         body: JSON.stringify({
           assetIds: assets.map((a) => a.id),
@@ -210,26 +207,6 @@ export function VideoAssetDownloadModal({
     } finally {
       setDownloadingAll(false)
     }
-  }
-
-  const formatFileSizeBigInt = (bytes: string) => {
-    return formatFileSize(Number(bytes))
-  }
-
-  const getCategoryLabel = (category: string | null) => {
-    if (!category) return t('other')
-    return category.charAt(0).toUpperCase() + category.slice(1)
-  }
-
-  const triggerDownload = (url: string) => {
-    const link = document.createElement('a')
-    link.href = url
-    link.download = ''
-    link.rel = 'noopener'
-    link.style.display = 'none'
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
   }
 
   if (!isOpen) return null
@@ -328,9 +305,9 @@ export function VideoAssetDownloadModal({
                     <div className="flex-1 min-w-0">
                       <p className="text-sm font-medium truncate">{asset.fileName}</p>
                       <div className="flex gap-3 text-xs text-muted-foreground">
-                        <span>{formatFileSizeBigInt(asset.fileSize)}</span>
+                        <span>{formatFileSize(Number(asset.fileSize))}</span>
                         <span>•</span>
-                        <span>{getCategoryLabel(asset.category)}</span>
+                        <span>{formatAssetCategory(asset.category, t('other'))}</span>
                       </div>
                     </div>
                     <Button
@@ -380,11 +357,10 @@ export function VideoAssetDownloadModal({
   )
 }
 
-function buildAuthHeaders(shareToken?: string | null, isAdmin?: boolean) {
+function buildAuthHeaders(shareToken?: string | null) {
   const headers: Record<string, string> = {}
-  const token = shareToken || (isAdmin ? getAccessToken() : null)
-  if (token) {
-    headers.Authorization = `Bearer ${token}`
+  if (shareToken) {
+    headers.Authorization = `Bearer ${shareToken}`
   }
   return headers
 }

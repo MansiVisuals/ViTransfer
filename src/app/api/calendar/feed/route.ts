@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db'
-import { rateLimit } from '@/lib/rate-limit'
+import { rateLimitByIp } from '@/lib/rate-limit'
 import { generateICalFeed } from '@/lib/ical'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
+import { logError } from '@/lib/logging'
 export const runtime = 'nodejs'
 
 export async function GET(request: NextRequest) {
@@ -10,7 +11,7 @@ export async function GET(request: NextRequest) {
   const messages = await loadLocaleMessages(locale).catch(() => null)
   const calendarMessages = messages?.calendar || {}
 
-  const rateLimitResult = await rateLimit(request, {
+  const rateLimitResult = await rateLimitByIp(request, {
     windowMs: 60 * 1000,
     maxRequests: 10,
     message: calendarMessages.tooManyRequestsSlowDown || 'Too many requests. Please slow down.'
@@ -69,7 +70,8 @@ export async function GET(request: NextRequest) {
         'Cache-Control': 'no-cache, no-store, must-revalidate',
       },
     })
-  } catch {
+  } catch (error) {
+    logError('[CALENDAR] Failed to build feed:', error)
     return NextResponse.json({ error: calendarMessages.operationFailed || 'Operation failed' }, { status: 500 })
   }
 }

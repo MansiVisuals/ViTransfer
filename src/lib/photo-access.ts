@@ -8,6 +8,7 @@ import { getSecuritySettings } from './video-access'
 import { isS3Mode } from './storage'
 import { s3GetPresignedStreamUrl } from './s3-storage'
 import { logError, logMessage } from './logging'
+import { isShareAccessRevokedSince } from './session-invalidation'
 
 /** SigV4 caps presigned URL lifetime at 7 days. */
 const MAX_PRESIGN_SECONDS = 604800
@@ -23,7 +24,7 @@ export interface AlbumAccessToken {
 }
 
 /**
- * Generate a time-limited album access token with session binding.
+ * Generate a time-limited album access token.
  * One token covers all photos in an album; cached per session to
  * prevent token proliferation (mirrors generateVideoAccessToken).
  */
@@ -39,9 +40,12 @@ export async function generateAlbumAccessToken(
   const cacheKey = `album_token_cache:${sessionId}:${isGuest ? 'guest' : 'full'}:${albumId}`
   const cachedToken = await redis.get(cacheKey)
 
+  const isAdmin = sessionId.startsWith('admin:')
+
   if (cachedToken) {
-    const tokenData = await redis.get(`album_access:${cachedToken}`)
-    if (tokenData) {
+    const cachedData = await verifyAlbumAccessToken(cachedToken)
+    // A token from before a share invalidation would be refused at redemption.
+    if (cachedData && (isAdmin || !(await isShareAccessRevokedSince(projectId, cachedData.createdAt)))) {
       return cachedToken
     }
   }
@@ -55,7 +59,7 @@ export async function generateAlbumAccessToken(
     sessionId,
     ipAddress,
     createdAt: Date.now(),
-    isAdmin: sessionId.startsWith('admin:'),
+    isAdmin,
     isGuest,
   }
 
@@ -123,7 +127,8 @@ export async function trackPhotoDownload(params: {
 }
 
 /**
- * Verify album access token and validate session binding.
+ * Load an album access token. The token is a bearer capability: it is not
+ * bound to the caller's session or IP.
  */
 export async function verifyAlbumAccessToken(token: string): Promise<AlbumAccessToken | null> {
   const redis = getRedis()

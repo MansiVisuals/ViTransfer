@@ -2,12 +2,15 @@ import { NextRequest, NextResponse } from 'next/server'
 import { verifyVideoAccessToken, detectHotlinking, trackVideoAccess, logSecurityEvent, getSecuritySettings } from '@/lib/video-access'
 import { getRedis } from '@/lib/redis'
 import { prisma } from '@/lib/db'
-import { createReadStream, existsSync, statSync } from 'fs'
+import { createReadStream } from 'fs'
+import { stat as statFile } from 'fs/promises'
 import { getFilePath, sanitizeFilenameForHeader, getVideoContentType, isS3Mode, createWebReadableStream } from '@/lib/storage'
 import { s3GetPresignedDownloadUrl, s3GetPresignedStreamUrl, s3FileExists } from '@/lib/s3-storage'
-import { rateLimit } from '@/lib/rate-limit'
+import { sanitizeContentType } from '@/lib/file-validation'
+import { rateLimitByIp } from '@/lib/rate-limit'
 import { getClientIpAddress } from '@/lib/utils'
 import { getAuthContext } from '@/lib/auth'
+import { isShareSessionRevoked, isShareAccessRevokedSince } from '@/lib/session-invalidation'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
 import {
@@ -26,7 +29,7 @@ const CONTENT_SESSION_WINDOW_SECONDS = 60
 
 /**
  * Content delivery endpoint - streams video/thumbnail content with security checks
- * Handles both admin and share token authentication with rate limiting and hotlink protection
+ * The access token in the path is the credential; adds rate limiting and hotlink protection
  * Supports range requests for video streaming and direct downloads
  *
  * @param request - NextRequest with authorization header and optional range header
@@ -49,7 +52,7 @@ export async function GET(
 
     const securitySettings = await getSecuritySettings()
 
-    const ipRateLimitResult = await rateLimit(request, {
+    const ipRateLimitResult = await rateLimitByIp(request, {
       windowMs: 60 * 1000,
       maxRequests: securitySettings.ipRateLimit,
       message: shareMessages.tooManyNetworkRequests || 'Too many requests from your network. Please slow down and try again later.'
@@ -70,33 +73,29 @@ export async function GET(
     const authContext = await getAuthContext(request)
 
     const redis = getRedis()
-    const tokenKey = `video_access:${token}`
-    const rawTokenData = await redis.get(tokenKey)
+    const verifiedToken = await verifyVideoAccessToken(token)
 
-    if (!rawTokenData) {
-  return NextResponse.json({ error: shareMessages.accessDenied || 'Access denied' }, { status: 403 })
+    if (!verifiedToken) {
+      return NextResponse.json({ error: shareMessages.accessDenied || 'Access denied' }, { status: 403 })
     }
 
-    const preliminaryTokenData = JSON.parse(rawTokenData)
-
-    const sessionId = preliminaryTokenData.sessionId
+    const sessionId = verifiedToken.sessionId
 
     // Determine if this is an admin request (JWT token OR explicit isAdmin flag in token data)
-    const isAdminRequest = authContext.isAdmin || preliminaryTokenData.isAdmin === true
+    const isAdminRequest = authContext.isAdmin || verifiedToken.isAdmin === true
 
-    if (isAdminRequest) {
-      const project = await prisma.project.findUnique({
-        where: { id: preliminaryTokenData.projectId },
-        select: { id: true }
-      })
-
-      if (!project) {
-  return NextResponse.json({ error: shareMessages.accessDenied || 'Access denied' }, { status: 403 })
-      }
+    // A token outlives its share session unless revocation is checked here.
+    if (
+      !isAdminRequest &&
+      (await isShareSessionRevoked(sessionId) ||
+        await isShareAccessRevokedSince(verifiedToken.projectId, verifiedToken.createdAt))
+    ) {
+      return NextResponse.json({ error: shareMessages.accessDenied || 'Access denied' }, { status: 403 })
     }
 
-    if (!sessionId) {
-  return NextResponse.json({ error: shareMessages.accessDenied || 'Access denied' }, { status: 401 })
+    // Stream tokens are handed to every viewer; only download-capable ones may fetch files.
+    if (isDownload && !isAdminRequest && verifiedToken.canDownload === false) {
+      return NextResponse.json({ error: shareMessages.accessDenied || 'Access denied' }, { status: 403 })
     }
 
     // Session-based content rate limiting.
@@ -123,7 +122,7 @@ export async function GET(
         await logSecurityEvent({
           type: 'RATE_LIMIT_HIT',
           severity: 'INFO',
-          projectId: preliminaryTokenData.projectId,
+          projectId: verifiedToken.projectId,
           sessionId,
           ipAddress: getClientIpAddress(request),
           details: {
@@ -139,18 +138,14 @@ export async function GET(
       }
     }
 
-    const verifiedToken = await verifyVideoAccessToken(token, request, sessionId)
-
-    if (!verifiedToken) {
-  return NextResponse.json({ error: shareMessages.accessDenied || 'Access denied' }, { status: 403 })
-    }
-
-    const hotlinkCheck = await detectHotlinking(
-      request,
-      sessionId,
-      verifiedToken.videoId,
-      verifiedToken.projectId
-    )
+    const hotlinkCheck = securitySettings.hotlinkProtection === 'DISABLED'
+      ? { isHotlinking: false as const }
+      : await detectHotlinking(
+          request,
+          sessionId,
+          verifiedToken.videoId,
+          verifiedToken.projectId
+        )
 
     if (hotlinkCheck.isHotlinking) {
       if (securitySettings.hotlinkProtection === 'BLOCK_STRICT') {
@@ -174,15 +169,25 @@ export async function GET(
 
     const video = await prisma.video.findUnique({
       where: { id: verifiedToken.videoId },
-      include: { project: true }
+      include: {
+        project: {
+          select: {
+            title: true,
+            status: true,
+            photoOnlyShare: true,
+            allowAssetDownload: true,
+            usePreviewForApprovedPlayback: true,
+          },
+        },
+      },
     })
 
     if (!video || video.projectId !== verifiedToken.projectId) {
-  return NextResponse.json({ error: shareMessages.accessDenied || 'Access denied' }, { status: 404 })
+      return NextResponse.json({ error: shareMessages.accessDenied || 'Access denied' }, { status: 404 })
     }
 
-    // Photo-only delivery: tokens minted before the switch was turned on stop working too
-    if (!isAdminRequest && video.project.photoOnlyShare) {
+    // Photo-only delivery and archiving: tokens minted before the change stop working too
+    if (!isAdminRequest && (video.project.photoOnlyShare || video.project.status === 'ARCHIVED')) {
       return NextResponse.json({ error: shareMessages.accessDenied || 'Access denied' }, { status: 404 })
     }
 
@@ -190,10 +195,10 @@ export async function GET(
     const requestedQuality = verifiedToken.quality
 
     const getPreferredPreviewPath = (preferClean: boolean): string | null => {
-      const clean2160 = (video as any).cleanPreview2160Path as string | null | undefined
+      const clean2160 = video.cleanPreview2160Path
       const clean1080 = video.cleanPreview1080Path
       const clean720 = video.cleanPreview720Path
-      const wm2160 = (video as any).preview2160Path as string | null | undefined
+      const wm2160 = video.preview2160Path
       const wm1080 = video.preview1080Path
       const wm720 = video.preview720Path
 
@@ -228,7 +233,7 @@ export async function GET(
       })
 
       if (!asset || asset.videoId !== video.id) {
-  return NextResponse.json({ error: shareMessages.assetNotFound || 'Asset not found' }, { status: 404 })
+      return NextResponse.json({ error: shareMessages.assetNotFound || 'Asset not found' }, { status: 404 })
       }
 
       // Check permissions (skip for admins and client-uploaded comment attachments)
@@ -244,7 +249,7 @@ export async function GET(
 
       filePath = asset.storagePath
       filename = asset.fileName
-      contentType = asset.fileType
+      contentType = sanitizeContentType(asset.fileType)
     } else {
       if (verifiedToken.quality === 'thumbnail') {
         filePath = video.thumbnailPath
@@ -260,13 +265,15 @@ export async function GET(
           filePath = originalPath
         }
       } else {
-        // Fall back to original if no preview exists (e.g. skipTranscoding enabled)
-        filePath = getPreferredPreviewPath(false) || originalPath
+        // A finished video without previews had transcoding skipped, so the original is its
+        // stream. While previews are still being made, viewers do not get the original instead.
+        const originalFallback = isAdminRequest || video.status === 'READY' ? originalPath : null
+        filePath = getPreferredPreviewPath(false) || originalFallback
       }
     }
 
     if (!filePath) {
-  return NextResponse.json({ error: shareMessages.accessDenied || 'Access denied' }, { status: 404 })
+      return NextResponse.json({ error: shareMessages.accessDenied || 'Access denied' }, { status: 404 })
     }
 
     // ── S3 mode: redirect browser directly to MinIO ───────────────────────────
@@ -276,18 +283,13 @@ export async function GET(
         return NextResponse.json({ error: shareMessages.accessDenied || 'Access denied' }, { status: 404 })
       }
 
-      // Track non-range access fire-and-forget — must not delay the 302 redirect
-      // back to the browser, otherwise the native download dialog stalls.
-      if (!isRangeRequest && !isAdminRequest) {
+      // Fire-and-forget — must not delay the 302 redirect back to the browser,
+      // otherwise the native download dialog stalls.
+      if (isDownload && !isRangeRequest && !isAdminRequest) {
         void trackVideoAccess({
           videoId: verifiedToken.videoId,
           projectId: verifiedToken.projectId,
-          sessionId,
-          tokenId: token,
-          request,
-          quality: verifiedToken.quality,
-          bandwidth: 0,
-          eventType: isDownload ? 'DOWNLOAD_COMPLETE' : 'PAGE_VISIT',
+          eventType: 'DOWNLOAD_COMPLETE',
           assetId: assetId || undefined,
         }).catch(() => {})
       }
@@ -325,22 +327,23 @@ export async function GET(
 
     const fullPath = getFilePath(filePath)
     
-    if (!existsSync(fullPath)) {
-  return NextResponse.json({ error: shareMessages.accessDenied || 'Access denied' }, { status: 404 })
+    const stat = await statFile(fullPath).catch(() => null)
+
+    if (!stat) {
+      return NextResponse.json({ error: shareMessages.accessDenied || 'Access denied' }, { status: 404 })
     }
 
-    const stat = statSync(fullPath)
-
     if (isDownload && verifiedToken.quality === 'thumbnail') {
-  return NextResponse.json({ error: shareMessages.thumbnailsCannotBeDownloaded || 'Thumbnails cannot be downloaded directly' }, { status: 403 })
+      return NextResponse.json({ error: shareMessages.thumbnailsCannotBeDownloaded || 'Thumbnails cannot be downloaded directly' }, { status: 403 })
     }
 
     const range = request.headers.get('range')
 
     const isThumbnail = verifiedToken.quality === 'thumbnail'
+    // private: the URL is a credential, so shared caches must not keep the response
     const cacheControl = isThumbnail
       ? 'private, no-store, must-revalidate'
-      : 'public, max-age=3600'
+      : 'private, max-age=3600'
 
     if (isDownload) {
       // Use asset filename if available, otherwise generate from video info
@@ -361,11 +364,6 @@ export async function GET(
           void trackVideoAccess({
             videoId: verifiedToken.videoId,
             projectId: verifiedToken.projectId,
-            sessionId,
-            tokenId: token,
-            request,
-            quality: verifiedToken.quality,
-            bandwidth: stat.size,
             eventType: 'DOWNLOAD_COMPLETE',
             assetId: assetId || undefined,
           }).catch(() => {})
@@ -465,7 +463,6 @@ export async function GET(
           'X-Content-Type-Options': 'nosniff',
           'X-Frame-Options': 'SAMEORIGIN',
           'Referrer-Policy': 'strict-origin-when-cross-origin',
-          'CF-Cache-Status': 'DYNAMIC',
         },
       })
     }
@@ -492,7 +489,6 @@ export async function GET(
         'X-Content-Type-Options': 'nosniff',
         'X-Frame-Options': 'SAMEORIGIN',
         'Referrer-Policy': 'strict-origin-when-cross-origin',
-        'CF-Cache-Status': 'DYNAMIC',
       },
     })
   } catch (error) {

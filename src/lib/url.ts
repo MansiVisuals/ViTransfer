@@ -1,6 +1,38 @@
 import { prisma } from './db'
 import { NextRequest } from 'next/server'
 import { headers } from 'next/headers'
+import { logWarn } from './logging'
+
+const HOST_PATTERN = /^(\[[0-9a-f:.]+\]|[a-z0-9._-]+)(:\d{1,5})?$/i
+
+let warnedAboutHeaderOrigin = false
+
+// A forwarded header carries one value per proxy; the first is the one the client used.
+function firstHeaderValue(value: string | null): string | null {
+  return value?.split(',')[0]?.trim() || null
+}
+
+// Only reached while no domain is set in settings. The headers come from the
+// client or its proxy, so the result is not a trusted origin.
+function originFromHeaders(
+  getHeader: (name: string) => string | null,
+  fallbackProto: string
+): string | null {
+  const host = firstHeaderValue(getHeader('x-forwarded-host')) || getHeader('host')?.trim()
+  if (!host || !HOST_PATTERN.test(host)) {
+    return null
+  }
+
+  const forwardedProto = firstHeaderValue(getHeader('x-forwarded-proto'))
+  const proto = forwardedProto === 'https' || forwardedProto === 'http' ? forwardedProto : fallbackProto
+
+  if (!warnedAboutHeaderOrigin) {
+    warnedAboutHeaderOrigin = true
+    logWarn('[URL] No domain is configured in Settings, so links are built from request headers. Set the domain to pin it.')
+  }
+
+  return `${proto}://${host}`
+}
 
 /**
  * Get the application URL from request headers
@@ -22,24 +54,22 @@ export async function getAppUrl(request?: NextRequest): Promise<string> {
   }
 
   if (request) {
-    const proto = request.headers.get('x-forwarded-proto') ||
-                  (request.url.startsWith('https') ? 'https' : 'http')
-    const host = request.headers.get('x-forwarded-host') ||
-                 request.headers.get('host')
+    const origin = originFromHeaders(
+      (name) => request.headers.get(name),
+      request.url.startsWith('https') ? 'https' : 'http'
+    )
 
-    if (host) {
-      return `${proto}://${host}`
+    if (origin) {
+      return origin
     }
   }
 
   try {
     const headersList = await headers()
-    const proto = headersList.get('x-forwarded-proto') || 'http'
-    const host = headersList.get('x-forwarded-host') ||
-                 headersList.get('host')
+    const origin = originFromHeaders((name) => headersList.get(name), 'http')
 
-    if (host) {
-      return `${proto}://${host}`
+    if (origin) {
+      return origin
     }
   } catch (error) {
     // Not in a request context
@@ -71,12 +101,18 @@ export async function getAppDomain(): Promise<string> {
 }
 
 /**
+ * Share URL for a project on an already resolved app URL
+ */
+export function buildShareUrl(baseUrl: string, projectSlug: string): string {
+  return `${baseUrl}/share/${projectSlug}`
+}
+
+/**
  * Generate a share URL for a project
  */
 export async function generateShareUrl(
   projectSlug: string,
   request?: NextRequest
 ): Promise<string> {
-  const baseUrl = await getAppUrl(request)
-  return `${baseUrl}/share/${projectSlug}`
+  return buildShareUrl(await getAppUrl(request), projectSlug)
 }

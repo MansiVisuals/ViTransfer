@@ -1,9 +1,15 @@
 import { prisma } from '../lib/db'
 import { getEmailSettings, sendEmail } from '../lib/email'
 import { generateAdminSummaryEmail } from '../lib/email-templates'
-import { generateShareUrl } from '../lib/url'
-import { getRedis } from '../lib/redis'
-import { getPeriodString, shouldSendNow, sendNotificationsWithRetry, normalizeNotificationDataTimecode } from './notification-helpers'
+import { buildShareUrl, getAppUrl } from '../lib/url'
+import {
+  MAX_ATTEMPTS,
+  getDueSendTime,
+  getPeriodString,
+  normalizeNotificationDataTimecode,
+  partitionCancelledNotifications,
+  sendNotificationsWithRetry,
+} from './notification-helpers'
 import { logError, logMessage } from '../lib/logging'
 
 /**
@@ -39,7 +45,7 @@ export async function processAdminNotifications() {
     logMessage(`[ADMIN]   Last sent: ${settings.lastAdminNotificationSent ? new Date(settings.lastAdminNotificationSent).toISOString() : 'Never'}`)
 
     // Check if it's time to send based on schedule
-    const shouldSend = shouldSendNow(
+    const sendTime = getDueSendTime(
       settings.adminNotificationSchedule,
       settings.adminNotificationTime,
       settings.adminNotificationDay,
@@ -47,19 +53,20 @@ export async function processAdminNotifications() {
       now
     )
 
-    if (!shouldSend) {
+    if (!sendTime) {
       logMessage(`[ADMIN] Not time to send yet - waiting for schedule`)
       return
     }
 
     logMessage(`[ADMIN] Time to send! Checking for pending notifications...`)
 
-    // Get pending admin notifications
+    // Get pending admin notifications queued up to the scheduled time
     const pendingNotifications = await prisma.notificationQueue.findMany({
       where: {
         sentToAdmins: false,
         adminFailed: false,
-        adminAttempts: { lt: 3 }
+        adminAttempts: { lt: MAX_ATTEMPTS },
+        createdAt: { lte: sendTime }
       },
       include: {
         project: {
@@ -77,22 +84,8 @@ export async function processAdminNotifications() {
     logMessage(`[ADMIN] Found ${pendingNotifications.length} pending notification(s)`)
 
     // Filter out cancelled notifications
-    const redis = getRedis()
-    const validNotifications = []
-    const cancelledNotificationIds = []
-
-    for (const notification of pendingNotifications) {
-      const commentId = (notification.data as any).commentId
-      if (commentId) {
-        const isCancelled = await redis.get(`comment_cancelled:${commentId}`)
-        if (isCancelled) {
-          logMessage(`[ADMIN]   Skipping cancelled notification for comment ${commentId}`)
-          cancelledNotificationIds.push(notification.id)
-          continue
-        }
-      }
-      validNotifications.push(notification)
-    }
+    const { validNotifications, cancelledIds: cancelledNotificationIds } =
+      await partitionCancelledNotifications(pendingNotifications)
 
     // Clean up cancelled notifications from queue
     if (cancelledNotificationIds.length > 0) {
@@ -108,6 +101,7 @@ export async function processAdminNotifications() {
     }
 
     // Group notifications by project
+    const baseUrl = await getAppUrl()
     const projectGroups: Record<string, any> = {}
     for (const notification of validNotifications) {
       const projectId = notification.projectId
@@ -115,7 +109,7 @@ export async function processAdminNotifications() {
         projectGroups[projectId] = {
           projectId,
           projectTitle: notification.project.title,
-          shareUrl: await generateShareUrl(notification.project.slug),
+          shareUrl: buildShareUrl(baseUrl, notification.project.slug),
           notifications: []
         }
       }
@@ -138,23 +132,17 @@ export async function processAdminNotifications() {
     const period = getPeriodString(settings.adminNotificationSchedule)
     const notificationIds = validNotifications.map(n => n.id)
 
-    // Increment attempt counter before sending
-    await prisma.notificationQueue.updateMany({
-      where: { id: { in: notificationIds } },
-      data: { adminAttempts: { increment: 1 } }
-    })
-
-    const currentAttempts = validNotifications[0]?.adminAttempts + 1 || 1
-    logMessage(`[ADMIN] Attempt #${currentAttempts} for ${validNotifications.length} notification(s)`)
+    logMessage(`[ADMIN] Sending ${validNotifications.length} notification(s)`)
 
     // Send summary to each admin
     const result = await sendNotificationsWithRetry({
       notificationIds,
-      currentAttempts,
       isClientNotification: false,
       logPrefix: '[ADMIN]',
-      onSuccess: async () => {
+      send: async () => {
         const projects = Object.values(projectGroups)
+        let delivered = 0
+        let lastFailure: string | undefined
 
         for (const admin of admins) {
           const summaryEmail = await generateAdminSummaryEmail({
@@ -174,11 +162,16 @@ export async function processAdminNotifications() {
           })
 
           if (result.success) {
+            delivered++
             logMessage(`[ADMIN]   Sent to ${admin.email}`)
           } else {
-            throw new Error(`Failed to send to ${admin.email}: ${result.error}`)
+            lastFailure = `Failed to send to ${admin.email}: ${result.error}`
+            logError(`[ADMIN]   ${lastFailure}`)
           }
         }
+
+        // Retrying the batch resends to everyone, so it only fails when nobody received it.
+        if (delivered === 0 && lastFailure) throw new Error(lastFailure)
       }
     })
 
@@ -188,7 +181,7 @@ export async function processAdminNotifications() {
         where: { id: 'default' },
         data: { lastAdminNotificationSent: now }
       })
-      logMessage(`[ADMIN] Summary sent (${pendingNotifications.length} notifications to ${admins.length} admins)`)
+      logMessage(`[ADMIN] Summary sent (${validNotifications.length} notifications to ${admins.length} admins)`)
     }
   } catch (error) {
     logError('Failed to process admin notifications:', error)

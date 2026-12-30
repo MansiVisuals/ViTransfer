@@ -6,6 +6,7 @@ import { sanitizeText } from '@/lib/security/html-sanitization'
 import { safeParseBody } from '@/lib/validation'
 import { SUPPORTED_LOCALES, getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
+import { z } from 'zod'
 
 
 interface RouteParams {
@@ -65,16 +66,18 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
     }
 
     if (email !== undefined) {
-      const trimmedEmail = email?.trim() || null
-      if (trimmedEmail && !trimmedEmail.includes('@')) {
+      const trimmedEmail = typeof email === 'string' ? email.trim() || null : null
+      const emailValid = email === null || typeof email === 'string'
+      if (!emailValid || (trimmedEmail && !z.string().email().safeParse(trimmedEmail).success)) {
         return NextResponse.json({ error: contactMessages?.invalidEmailFormat || 'Invalid email format' }, { status: 400 })
       }
       updateData.email = trimmedEmail
     }
 
     if (language !== undefined) {
-      const contactLanguage = language?.trim() || null
-      if (contactLanguage && !SUPPORTED_LOCALES.includes(contactLanguage as any)) {
+      const contactLanguage = typeof language === 'string' ? language.trim() || null : null
+      const languageValid = language === null || typeof language === 'string'
+      if (!languageValid || (contactLanguage && !SUPPORTED_LOCALES.includes(contactLanguage as any))) {
         return NextResponse.json({ error: contactMessages?.unsupportedLanguage || 'Unsupported language' }, { status: 400 })
       }
       updateData.language = contactLanguage

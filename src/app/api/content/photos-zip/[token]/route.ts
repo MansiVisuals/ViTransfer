@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db'
 import { lazyDownloadFile, sanitizeFilenameForHeader } from '@/lib/storage'
-import { rateLimit } from '@/lib/rate-limit'
+import { createZipEntryNamer, sanitizeZipEntrySegment } from '@/lib/zip-entries'
+import { rateLimitByIp } from '@/lib/rate-limit'
 import { getRedis, consumeTokenAtomically } from '@/lib/redis'
 import { getClientIpAddress } from '@/lib/utils'
+import { isShareSessionRevoked, isShareAccessRevokedSince } from '@/lib/session-invalidation'
 import { logSecurityEvent } from '@/lib/video-access'
 import { trackPhotoDownload } from '@/lib/photo-access'
 import { getDownloadLinkSettings } from '@/lib/settings'
@@ -31,7 +33,7 @@ export async function GET(
 
     const { token } = await params
 
-    const rateLimitResult = await rateLimit(request, {
+    const rateLimitResult = await rateLimitByIp(request, {
       windowMs: 60 * 1000,
       maxRequests: 30,
       message: photoMessages.tooManyDownloadRequests || 'Too many download requests. Please slow down.',
@@ -80,12 +82,26 @@ export async function GET(
       return NextResponse.json({ error: photoMessages.accessDenied || 'Access denied' }, { status: 403 })
     }
 
+    // A link outlives its share session unless revocation is checked here.
+    if (
+      tokenData.isAdmin !== true &&
+      (await isShareSessionRevoked(sessionId) ||
+        await isShareAccessRevokedSince(projectId, tokenData.createdAt))
+    ) {
+      return NextResponse.json({ error: photoMessages.accessDenied || 'Access denied' }, { status: 403 })
+    }
+
     const project = await prisma.project.findUnique({
       where: { id: projectId },
-      select: { id: true, title: true },
+      select: { id: true, title: true, status: true, allowPhotoDownload: true },
     })
 
     if (!project) {
+      return NextResponse.json({ error: photoMessages.accessDenied || 'Access denied' }, { status: 403 })
+    }
+
+    // A link outlives the request that minted it, so what allowed it is checked again.
+    if (tokenData.isAdmin !== true && (project.status === 'ARCHIVED' || !project.allowPhotoDownload)) {
       return NextResponse.json({ error: photoMessages.accessDenied || 'Access denied' }, { status: 403 })
     }
 
@@ -135,30 +151,13 @@ export async function GET(
     })
 
     // Project scope nests entries per album folder; dedupe duplicate names
-    const usedNames = new Set<string>()
-    const uniqueEntryName = (name: string): string => {
-      if (!usedNames.has(name)) {
-        usedNames.add(name)
-        return name
-      }
-      const dot = name.lastIndexOf('.')
-      const base = dot > 0 ? name.slice(0, dot) : name
-      const ext = dot > 0 ? name.slice(dot) : ''
-      let counter = 1
-      let candidate = `${base}_${counter}${ext}`
-      while (usedNames.has(candidate)) {
-        counter += 1
-        candidate = `${base}_${counter}${ext}`
-      }
-      usedNames.add(candidate)
-      return candidate
-    }
+    const uniqueEntryName = createZipEntryNamer()
 
     for (const photo of photos) {
       const folder = scope === 'project'
-        ? `${photo.album.name.replace(/[/\\:]/g, '_')}/`
+        ? `${sanitizeZipEntrySegment(photo.album.name)}/`
         : ''
-      const entryName = uniqueEntryName(`${folder}${photo.fileName}`)
+      const entryName = uniqueEntryName(`${folder}${sanitizeZipEntrySegment(photo.fileName)}`)
       archive.append(lazyDownloadFile(photo.storagePath), { name: entryName })
     }
 

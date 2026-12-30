@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import crypto from 'crypto'
-import { prisma } from './db'
 import { getClientIpAddress } from './utils'
 import { getRedis } from './redis'
+import { getMaxAuthAttempts } from './settings'
 import { logError, logWarn } from '@/lib/logging'
 
 interface RateLimitEntry {
@@ -94,7 +94,7 @@ async function deleteRateLimitEntry(identifier: string): Promise<void> {
 /**
  * General-purpose rate limiter
  * Returns NextResponse with 429 status if rate limit exceeded, null otherwise
- * Throws error if Redis is unavailable (fail closed)
+ * Returns 503 if Redis is unavailable (fail closed)
  */
 export async function rateLimit(
   request: NextRequest,
@@ -151,7 +151,7 @@ export async function rateLimit(
 /**
  * Login-specific rate limiter
  * Only increments on failed attempts, clears on success
- * Throws error if Redis is unavailable (fail closed)
+ * Reports the request as limited if Redis is unavailable (fail closed)
  */
 export async function checkRateLimit(
   request: NextRequest,
@@ -188,22 +188,17 @@ export async function incrementRateLimit(
   request: NextRequest,
   type: 'login' = 'login',
   customKey?: string
-): Promise<{ lockedOut: boolean }> {
+): Promise<{ lockedOut: boolean; exceeded: boolean }> {
   try {
     const identifier = getIdentifier(request, type, customKey)
     const now = Date.now()
     const windowMs = 15 * 60 * 1000 // 15 minutes
     const ttlSeconds = Math.ceil(windowMs / 1000)
 
-    // Get maxAttempts from SecuritySettings
-    const settings = await prisma.securitySettings.findUnique({
-      where: { id: 'default' },
-      select: { passwordAttempts: true }
-    })
-    const maxAttempts = settings?.passwordAttempts || 5
+    const maxAttempts = await getMaxAuthAttempts()
 
     const redis = getRedis()
-    const [limited] = (await redis.eval(
+    const [limited, , count] = (await redis.eval(
       RATE_LIMIT_SCRIPT,
       1,
       identifier,
@@ -214,12 +209,14 @@ export async function incrementRateLimit(
       '0',
     )) as [number, number, number]
 
-    return { lockedOut: limited === 1 }
+    // exceeded: this attempt is past the limit, which a caller that counts before
+    // checking the secret must refuse.
+    return { lockedOut: limited === 1, exceeded: count > maxAttempts }
   } catch (error) {
     logError('Rate limit increment error:', error)
     // Fail closed for security-sensitive flows (e.g. login/password verification).
     // If the limiter backend is degraded, deny attempts instead of allowing brute-force gaps.
-    return { lockedOut: true }
+    return { lockedOut: true, exceeded: true }
   }
 }
 
@@ -267,8 +264,12 @@ export async function getRateLimitedEntries(): Promise<Array<{
       const [nextCursor, keys] = await redis.scan(cursor, 'MATCH', 'ratelimit:*', 'COUNT', 100)
       cursor = nextCursor
 
-      for (const key of keys) {
-        const data = await redis.get(key)
+      if (keys.length === 0) continue
+      const values = await redis.mget(keys)
+
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i]
+        const data = values[i]
         if (!data) continue
 
         try {
@@ -305,6 +306,8 @@ export async function getRateLimitedEntries(): Promise<Array<{
  * @returns Number of keys deleted (0 if key not found, 1 if deleted)
  */
 export async function clearRateLimitByKey(key: string): Promise<number> {
+  if (!key.startsWith('ratelimit:')) return 0
+
   try {
     const redis = getRedis()
     const deleted = await redis.del(key)
@@ -318,34 +321,141 @@ export async function clearRateLimitByKey(key: string): Promise<number> {
   }
 }
 
+// Lockout counter with the same entry shape as RATE_LIMIT_SCRIPT, for callers that
+// build their own key. The attempt that reaches maxAttempts is still granted and sets
+// the lockout, so a caller counts before it checks a secret and concurrent requests
+// cannot share a slot. ARGV: now, windowMs, maxAttempts, ttl. Returns [granted, retryAfter, count].
+const ATTEMPT_SLOT_SCRIPT = `
+local now = tonumber(ARGV[1])
+local windowMs = tonumber(ARGV[2])
+local maxAttempts = tonumber(ARGV[3])
+local ttl = tonumber(ARGV[4])
+
+local data = redis.call('GET', KEYS[1])
+local entry = nil
+if data then
+  local ok, decoded = pcall(cjson.decode, data)
+  if ok and type(decoded) == 'table' then entry = decoded end
+end
+
+local previousCount = 0
+if entry then previousCount = tonumber(entry.count) or 0 end
+
+if entry and type(entry.lockoutUntil) == 'number' and entry.lockoutUntil > now then
+  return {0, math.ceil((entry.lockoutUntil - now) / 1000), previousCount}
+end
+
+local count = 1
+local firstAttempt = now
+if entry and type(entry.firstAttempt) == 'number' and now - entry.firstAttempt <= windowMs then
+  count = previousCount + 1
+  firstAttempt = entry.firstAttempt
+end
+
+local updated = {count = count, firstAttempt = firstAttempt, lastAttempt = now}
+if count >= maxAttempts then
+  updated.lockoutUntil = now + windowMs
+end
+redis.call('SETEX', KEYS[1], ttl, cjson.encode(updated))
+return {1, 0, count}
+`
+
+// Returns a slot taken by an attempt that succeeded. ARGV: maxAttempts, ttl.
+const ATTEMPT_RELEASE_SCRIPT = `
+local data = redis.call('GET', KEYS[1])
+if not data then return 0 end
+local ok, entry = pcall(cjson.decode, data)
+if not ok or type(entry) ~= 'table' then return 0 end
+
+local count = (tonumber(entry.count) or 1) - 1
+if count <= 0 then
+  redis.call('DEL', KEYS[1])
+  return 0
+end
+
+entry.count = count
+if count < tonumber(ARGV[1]) then entry.lockoutUntil = nil end
+local ttl = redis.call('TTL', KEYS[1])
+if ttl <= 0 then ttl = tonumber(ARGV[2]) end
+redis.call('SETEX', KEYS[1], ttl, cjson.encode(entry))
+return count
+`
+
 /**
- * Clear ALL active rate limit lockouts
- *
- * Nuclear option for admins when individual clearing doesn't work
- * (e.g., multiple keys for same user via email + IP hashing)
- *
- * @returns Number of entries cleared
+ * Atomically take one attempt from a lockout counter before checking a secret.
+ * Throws if Redis is unavailable, so callers fail closed.
  */
-export async function clearAllRateLimits(): Promise<number> {
+export async function consumeAttemptSlot(
+  key: string,
+  maxAttempts: number,
+  windowMs: number
+): Promise<{ granted: boolean; retryAfter: number; count: number }> {
+  const [granted, retryAfter, count] = (await getRedis().eval(
+    ATTEMPT_SLOT_SCRIPT,
+    1,
+    key,
+    String(Date.now()),
+    String(windowMs),
+    String(maxAttempts),
+    String(Math.ceil(windowMs / 1000)),
+  )) as [number, number, number]
+
+  return { granted: granted === 1, retryAfter, count }
+}
+
+/**
+ * Give back a slot from consumeAttemptSlot when the attempt succeeded and the
+ * counter is shared with other callers, so only failures count against it.
+ */
+export async function releaseAttemptSlot(
+  key: string,
+  maxAttempts: number,
+  windowMs: number
+): Promise<void> {
   try {
-    const redis = getRedis()
-
-    let clearedCount = 0
-    let cursor = '0'
-
-    do {
-      const [nextCursor, keys] = await redis.scan(cursor, 'MATCH', 'ratelimit:*', 'COUNT', 100)
-      cursor = nextCursor
-
-      for (const key of keys) {
-        await redis.del(key)
-        clearedCount++
-      }
-    } while (cursor !== '0')
-
-    return clearedCount
+    await getRedis().eval(
+      ATTEMPT_RELEASE_SCRIPT,
+      1,
+      key,
+      String(maxAttempts),
+      String(Math.ceil(windowMs / 1000)),
+    )
   } catch (error) {
-    logError('Clear all rate limits error:', error)
-    throw new Error('Failed to clear all rate limits')
+    logError('Rate limit release error:', error)
   }
+}
+
+// Loopback, private and link-local ranges: a reverse proxy that does not forward
+// the client address, or a LAN peer.
+function isNonPublicAddress(ip: string): boolean {
+  const address = ip.toLowerCase().replace(/^::ffff:/, '')
+  return (
+    /^(10|127)\./.test(address) ||
+    /^192\.168\./.test(address) ||
+    /^169\.254\./.test(address) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(address) ||
+    address === '::1' ||
+    /^f[cd][0-9a-f]{2}:/.test(address) ||
+    /^fe[89ab][0-9a-f]:/.test(address)
+  )
+}
+
+/**
+ * rateLimit() keyed on the client address alone. For endpoints reachable without
+ * an admin session, where a new User-Agent must not open a fresh bucket.
+ */
+export async function rateLimitByIp(
+  request: NextRequest,
+  options: {
+    windowMs: number
+    maxRequests: number
+    message?: string
+  },
+  identifier: string
+): Promise<NextResponse | null> {
+  const ip = getClientIpAddress(request)
+  // An address that is unknown or not the client's own would put every visitor in
+  // one bucket, so those keep the address + User-Agent key.
+  const isClientAddress = ip !== 'unknown' && !isNonPublicAddress(ip)
+  return rateLimit(request, options, identifier, isClientAddress ? ip : undefined)
 }

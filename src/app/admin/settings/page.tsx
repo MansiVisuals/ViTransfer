@@ -14,6 +14,7 @@ import { VideoProcessingSettingsSection } from '@/components/settings/VideoProce
 import { ProjectDefaultsSection } from '@/components/settings/ProjectDefaultsSection'
 import { SecuritySettingsSection } from '@/components/settings/SecuritySettingsSection'
 import { BlocklistSection } from '@/components/settings/BlocklistSection'
+import { ADMIN_SETTINGS_SAVED_EVENT } from '@/components/AdminSidebar'
 import { apiPatch, apiPost, apiFetch } from '@/lib/api-client'
 
 interface Settings {
@@ -100,9 +101,9 @@ export default function GlobalSettingsPage() {
   const t = useTranslations('settings')
   const tc = useTranslations('common')
 
-  const [_settings, setSettings] = useState<Settings | null>(null)
-  const [_securitySettings, setSecuritySettings] = useState<SecuritySettings | null>(null)
   const [loading, setLoading] = useState(true)
+  // Saving a form that never received the stored values would overwrite them with defaults
+  const [settingsLoaded, setSettingsLoaded] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [success, setSuccess] = useState(false)
@@ -397,16 +398,16 @@ export default function GlobalSettingsPage() {
           throw new Error(t('failedToLoad'))
         }
         const data = await response.json()
-        setSettings(data)
-
-        applySettingsToForm(data)
 
         const securityResponse = await apiFetch('/api/settings/security')
-        if (securityResponse.ok) {
-          const securityData = await securityResponse.json()
-          setSecuritySettings(securityData)
-          applySecuritySettingsToForm(securityData)
+        if (!securityResponse.ok) {
+          throw new Error(t('failedToLoad'))
         }
+        const securityData = await securityResponse.json()
+
+        applySettingsToForm(data)
+        applySecuritySettingsToForm(securityData)
+        setSettingsLoaded(true)
       } catch (err) {
         setError(t('failedToLoad'))
       } finally {
@@ -442,10 +443,10 @@ export default function GlobalSettingsPage() {
   }
 
   useEffect(() => {
-    if (showSecuritySettings || showBlocklist || activeSection === 'blocklist') {
+    if (showBlocklist || activeSection === 'blocklist') {
       loadBlocklists()
     }
-  }, [showSecuritySettings, showBlocklist, activeSection])
+  }, [showBlocklist, activeSection])
 
   const handleAddIP = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -536,7 +537,7 @@ export default function GlobalSettingsPage() {
     setLogoError('')
 
     try {
-      let newLogoPath = brandingLogoPath
+      // The logo and favicon routes store their own paths; mirror them so a retried save stays in sync
       if (pendingLogoFile) {
         setLogoUploading(true)
         try {
@@ -550,7 +551,7 @@ export default function GlobalSettingsPage() {
           if (!res.ok) {
             throw new Error(data?.error || t('failedToUploadLogo'))
           }
-          newLogoPath = data.path || '/uploads/branding/logo.svg'
+          setBrandingLogoPath(data.path || '/api/branding/logo')
           setPendingLogoFile(null)
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : t('failedToUploadLogo')
@@ -567,7 +568,7 @@ export default function GlobalSettingsPage() {
             const data = await res.json().catch(() => ({}))
             throw new Error(data?.error || t('failedToRemoveLogo'))
           }
-          newLogoPath = null
+          setBrandingLogoPath(null)
           setPendingLogoRemoval(false)
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : t('failedToRemoveLogo')
@@ -578,7 +579,6 @@ export default function GlobalSettingsPage() {
         }
       }
 
-      let newFaviconPath = brandingFaviconPath
       if (pendingFaviconFile) {
         setFaviconUploading(true)
         try {
@@ -599,7 +599,7 @@ export default function GlobalSettingsPage() {
           if (!res.ok) {
             throw new Error(data?.error || t('faviconUploadFailed'))
           }
-          newFaviconPath = data.path || '/api/branding/favicon'
+          setBrandingFaviconPath(data.path || '/api/branding/favicon')
           setPendingFaviconFile(null)
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : t('faviconUploadFailed')
@@ -616,7 +616,7 @@ export default function GlobalSettingsPage() {
             const data = await res.json().catch(() => ({}))
             throw new Error(data?.error || t('faviconRemoveFailed'))
           }
-          newFaviconPath = null
+          setBrandingFaviconPath(null)
           setPendingFaviconRemoval(false)
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : t('faviconRemoveFailed')
@@ -632,8 +632,6 @@ export default function GlobalSettingsPage() {
         defaultTheme: defaultTheme || 'auto',
         accentColor: accentColor || 'blue',
         companyName: companyName || null,
-        brandingLogoPath: newLogoPath || null,
-        brandingFaviconPath: newFaviconPath || null,
         emailHeaderStyle: emailHeaderStyle || 'LOGO_AND_NAME',
         smtpServer: smtpServer || null,
         smtpPort: smtpPort ? parseInt(smtpPort, 10) : 587,
@@ -669,7 +667,7 @@ export default function GlobalSettingsPage() {
       }
 
       // Save global settings
-      await apiPatch('/api/settings', updates)
+      const savedSettings = await apiPatch<Settings>('/api/settings', updates)
 
       // Save security settings
       const securityUpdates = {
@@ -693,28 +691,17 @@ export default function GlobalSettingsPage() {
         viewSecurityEvents,
       }
 
-      await apiPatch('/api/settings/security', securityUpdates)
+      const savedSecuritySettings = await apiPatch<SecuritySettings>('/api/settings/security', securityUpdates)
 
       setSuccess(true)
       setTimeout(() => setSuccess(false), 3000)
 
-      // Reload settings data to reflect changes
-      const refreshResponse = await apiFetch('/api/settings')
-      if (refreshResponse.ok) {
-        const refreshedData = await refreshResponse.json()
-        setSettings(refreshedData)
-        applySettingsToForm(refreshedData)
-      }
+      // Both PATCH responses carry the stored rows
+      applySettingsToForm(savedSettings)
+      applySecuritySettingsToForm(savedSecuritySettings)
 
-      // Reload security settings data
-      const securityRefreshResponse = await apiFetch('/api/settings/security')
-      if (securityRefreshResponse.ok) {
-        const refreshedSecurityData = await securityRefreshResponse.json()
-        setSecuritySettings(refreshedSecurityData)
-        applySecuritySettingsToForm(refreshedSecurityData)
-      }
-
-      // Refresh the page to update server components (like AdminSidebar menu)
+      // The sidebar reads its settings client-side; the root layout supplies language and appearance
+      window.dispatchEvent(new Event(ADMIN_SETTINGS_SAVED_EVENT))
       router.refresh()
     } catch (err) {
       setError(err instanceof Error ? err.message : t('failedToSave'))
@@ -763,7 +750,7 @@ export default function GlobalSettingsPage() {
     } catch (error) {
       setTestEmailResult({
         type: 'error',
-        message: t('failedToSendTest')
+        message: error instanceof Error && error.message ? error.message : t('failedToSendTest')
       })
     } finally {
       setTestEmailSending(false)
@@ -884,7 +871,7 @@ export default function GlobalSettingsPage() {
               </p>
             </div>
 
-            <Button onClick={handleSave} variant="default" disabled={saving} size="default">
+            <Button onClick={handleSave} variant="default" disabled={saving || !settingsLoaded} size="default">
               <Save className="w-4 h-4 sm:mr-2" />
               <span className="hidden sm:inline">{saving ? tc('saving') : tc('saveChanges')}</span>
             </Button>
@@ -983,7 +970,7 @@ export default function GlobalSettingsPage() {
         )}
 
         <div className="mt-6 sm:mt-8 pb-20 lg:pb-24 flex justify-end">
-          <Button onClick={handleSave} variant="default" disabled={saving} size="default">
+          <Button onClick={handleSave} variant="default" disabled={saving || !settingsLoaded} size="default">
             <Save className="w-4 h-4 sm:mr-2" />
             <span className="hidden sm:inline">{saving ? tc('saving') : tc('saveChanges')}</span>
           </Button>

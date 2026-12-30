@@ -16,8 +16,10 @@ function parseEnvInt(name: string, max: number): number | null {
 }
 
 /**
- * Budget-based CPU allocation: worst case (all video workers + clean preview
- * encoding at once) stays at or under half the host, on any host size.
+ * Budget-based CPU allocation: the worst case for transcodes (all video workers
+ * + clean preview encoding at once) stays at or under half the host from 4
+ * threads up; below that every job still gets one thread. Photo, asset and
+ * client upload jobs are outside the budget.
  * WORKER_CONCURRENCY and FFMPEG_THREADS_PER_JOB override the computed values.
  */
 export function getCpuAllocation(): CpuAllocation {

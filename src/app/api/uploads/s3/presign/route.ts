@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
+import path from 'path'
+import { safeParseBody } from '@/lib/validation'
 import { prisma } from '@/lib/db'
 import { isS3Mode } from '@/lib/storage'
 import {
@@ -7,7 +9,7 @@ import {
   s3AbortMultipartUpload,
 } from '@/lib/s3-storage'
 import { ALL_ALLOWED_EXTENSIONS } from '@/lib/asset-validation'
-import { FILE_LIMITS, ALLOWED_PHOTO_TYPES, sanitizeContentType } from '@/lib/file-validation'
+import { FILE_LIMITS, ALLOWED_PHOTO_TYPES, isAllowedUploadExtension, sanitizeContentType } from '@/lib/file-validation'
 import { verifyS3UploadAccess } from '@/lib/s3-upload-auth'
 import { logError } from '@/lib/logging'
 import { rateLimit } from '@/lib/rate-limit'
@@ -41,7 +43,9 @@ export async function POST(request: NextRequest) {
   let initiatedMultipart: { key: string; uploadId: string } | null = null
 
   try {
-    const body = await request.json()
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data ?? {}
     const { videoId, assetId, projectUploadId, photoId, filename, contentType, fileSize } = body as {
       videoId?: string
       assetId?: string
@@ -119,31 +123,6 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    // ── Validate file extension ────────────────────────────────────────────────
-    const ext = filename.toLowerCase().slice(filename.lastIndexOf('.'))
-    if (videoId) {
-      if (!FILE_LIMITS.ALLOWED_EXTENSIONS.includes(ext)) {
-        return NextResponse.json(
-          { error: `Invalid video format: ${ext}. Allowed: ${FILE_LIMITS.ALLOWED_EXTENSIONS.join(', ')}` },
-          { status: 400 }
-        )
-      }
-    } else if (photoId) {
-      if (!ALLOWED_PHOTO_TYPES.extensions.includes(ext)) {
-        return NextResponse.json(
-          { error: `Invalid photo format: ${ext}. Allowed: ${ALLOWED_PHOTO_TYPES.extensions.join(', ')}` },
-          { status: 400 }
-        )
-      }
-    } else {
-      if (!ALL_ALLOWED_EXTENSIONS.includes(ext)) {
-        return NextResponse.json(
-          { error: `Invalid file type: ${ext}` },
-          { status: 400 }
-        )
-      }
-    }
-
     // ── Resolve S3 key from DB ─────────────────────────────────────────────────
     // Auth helper already resolved s3Key for non-video uploads.
     // For videos, we need extra status check so re-fetch here.
@@ -155,6 +134,33 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: 'Video is not in UPLOADING state' }, { status: 400 })
       }
       s3Key = video.originalStoragePath
+    }
+
+    // ── Validate file extension ────────────────────────────────────────────────
+    // The key is what gets stored and served; the filename in the body is client input.
+    // Only assets fall back to it, see isAllowedUploadExtension.
+    const ext = path.extname(s3Key).toLowerCase()
+    if (videoId) {
+      if (!isAllowedUploadExtension(s3Key, FILE_LIMITS.ALLOWED_EXTENSIONS)) {
+        return NextResponse.json(
+          { error: `Invalid video format: ${ext}. Allowed: ${FILE_LIMITS.ALLOWED_EXTENSIONS.join(', ')}` },
+          { status: 400 }
+        )
+      }
+    } else if (photoId) {
+      if (!isAllowedUploadExtension(s3Key, ALLOWED_PHOTO_TYPES.extensions)) {
+        return NextResponse.json(
+          { error: `Invalid photo format: ${ext}. Allowed: ${ALLOWED_PHOTO_TYPES.extensions.join(', ')}` },
+          { status: 400 }
+        )
+      }
+    } else {
+      if (!isAllowedUploadExtension(s3Key, ALL_ALLOWED_EXTENSIONS, assetId ? sanitizedFilename : undefined)) {
+        return NextResponse.json(
+          { error: `Invalid file type: ${ext}` },
+          { status: 400 }
+        )
+      }
     }
 
     // ── Create multipart upload and presign all part URLs ─────────────────────

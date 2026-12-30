@@ -4,7 +4,7 @@ Configure in the admin panel under Settings.
 
 ## Company branding
 - Company Name: shown in emails and comments.
-- App Domain: required for passkeys and deep links (e.g., `https://yourdomain.com`).
+- App Domain: required for passkeys, deep links, password reset emails and recipient portal sign-in links (e.g., `https://yourdomain.com`).
 
 ## Branding & Appearance
 - Logo upload: SVG format, max 300KB. Displayed in email headers and admin panel.

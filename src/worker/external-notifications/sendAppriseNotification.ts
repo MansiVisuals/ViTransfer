@@ -18,6 +18,18 @@ export interface AppriseNotificationResult {
   stderr?: string
 }
 
+// The runner gets what Python and outbound HTTP need, and none of the worker's
+// secrets (database, encryption and storage credentials).
+const RUNNER_ENV = /^(PATH|HOME|USER|LOGNAME|LANG|LANGUAGE|TZ|TMPDIR|VIRTUAL_ENV|(HTTPS?|ALL|NO)_PROXY|SSL_CERT_(FILE|DIR)|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE|LC_.+|PYTHON.+)$/i
+
+function runnerEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env }
+  for (const name of Object.keys(env)) {
+    if (!RUNNER_ENV.test(name)) delete env[name]
+  }
+  return env
+}
+
 export async function sendAppriseNotification(
   request: AppriseNotificationRequest
 ): Promise<AppriseNotificationResult> {
@@ -28,7 +40,7 @@ export async function sendAppriseNotification(
   return new Promise((resolve) => {
     const child = spawn(pythonBin, [runnerPath], {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: process.env,
+      env: runnerEnv(),
     })
 
     let stdout = ''
@@ -48,6 +60,16 @@ export async function sendAppriseNotification(
         stderr,
       })
     }, timeoutMs)
+
+    // Without a listener a spawn failure (e.g. python missing) is an unhandled
+    // 'error' event, which takes the whole worker process down.
+    child.on('error', (error) => {
+      clearTimeout(timeout)
+      if (exited) return
+      exited = true
+      resolve({ success: false, error: `Failed to start Apprise runner: ${error.message}` })
+    })
+    child.stdin.on('error', () => {})
 
     child.stdout.on('data', (chunk) => {
       stdout += chunk.toString('utf8')

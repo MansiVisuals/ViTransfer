@@ -14,7 +14,7 @@ import type {
 } from '@simplewebauthn/server'
 import { isoBase64URL } from '@simplewebauthn/server/helpers'
 import { prisma } from './db'
-import { getRedis } from './redis'
+import { getRedis, consumeTokenAtomically } from './redis'
 import { getWebAuthnConfig } from './settings'
 import { logSecurityEvent } from './video-access'
 import { logError } from './logging'
@@ -62,9 +62,10 @@ async function retrieveAndDeleteChallenge(
   const key = `${prefix}${userId}`
 
   const challenge = await redis.get(key)
-  await redis.del(key)
+  if (!challenge) return null
 
-  return challenge
+  // Single use: of two requests that read the same challenge, one gets it
+  return (await consumeTokenAtomically(redis, key, challenge)) ? challenge : null
 }
 
 /** SECURITY: Requires authenticated user (can only register passkeys for yourself) */
@@ -204,57 +205,22 @@ export async function verifyPasskeyRegistration(
   }
 }
 
-export async function generatePasskeyAuthenticationOptions(
-  email?: string
-): Promise<{ options: PublicKeyCredentialRequestOptionsJSON; sessionId?: string }> {
+/** Usernameless: the authenticator picks the credential, and the challenge is keyed by the returned sessionId. */
+export async function generatePasskeyAuthenticationOptions(): Promise<{
+  options: PublicKeyCredentialRequestOptionsJSON
+  sessionId: string
+}> {
   const { rpID } = await getWebAuthnConfig()
 
-  let user
-  let challengeKey: string
-  let sessionId: string | undefined
-
-  if (email) {
-
-    user = await prisma.user.findUnique({
-      where: { email },
-      select: {
-        id: true,
-        passkeys: {
-          select: {
-            credentialID: true,
-            transports: true,
-          },
-        },
-      },
-    })
-
-    if (user && user.passkeys.length > 0) {
-      challengeKey = user.id
-    } else {
-      // SECURITY: Unknown user / no passkeys must be indistinguishable from a known user.
-      user = null
-      sessionId = `usernameless:${Date.now()}:${crypto.randomUUID()}`
-      challengeKey = sessionId
-    }
-  } else {
-    sessionId = `usernameless:${Date.now()}:${crypto.randomUUID()}`
-    challengeKey = sessionId
-  }
+  const sessionId = `usernameless:${Date.now()}:${crypto.randomUUID()}`
 
   const options = await generateAuthenticationOptions({
     rpID,
-    allowCredentials: user
-      ? user.passkeys.map((passkey) => ({
-          id: isoBase64URL.fromBuffer(passkey.credentialID),
-          type: 'public-key' as const,
-          transports: passkey.transports as AuthenticatorTransport[],
-        }))
-      : [],
-
+    allowCredentials: [],
     userVerification: 'preferred',
   })
 
-  await storeChallenge(challengeKey, options.challenge, 'auth')
+  await storeChallenge(sessionId, options.challenge, 'auth')
 
   return {
     options,
@@ -264,7 +230,7 @@ export async function generatePasskeyAuthenticationOptions(
 
 export async function verifyPasskeyAuthentication(
   response: AuthenticationResponseJSON,
-  sessionId?: string,
+  sessionId: string,
   ipAddress?: string
 ): Promise<{ success: boolean; user?: AuthUser; error?: string }> {
   try {
@@ -293,8 +259,7 @@ export async function verifyPasskeyAuthentication(
       }
     }
 
-    const challengeKey = sessionId || credential.user.id
-    const expectedChallenge = await retrieveAndDeleteChallenge(challengeKey, 'auth')
+    const expectedChallenge = await retrieveAndDeleteChallenge(sessionId, 'auth')
 
     if (!expectedChallenge) {
       return {
@@ -311,7 +276,9 @@ export async function verifyPasskeyAuthentication(
       credential: {
         id: isoBase64URL.fromBuffer(credential.credentialID),
         publicKey: credential.publicKey,
-        counter: Number(credential.counter),
+        // The library compares counters before it verifies the signature. Passing 0
+        // skips that, so the stored counter is compared below on a verified response.
+        counter: 0,
         transports: credential.transports as AuthenticatorTransport[],
       },
       requireUserVerification: false,
@@ -389,7 +356,6 @@ export async function verifyPasskeyAuthentication(
       severity: 'WARNING',
       ipAddress,
       details: {
-        usernameless: !sessionId,
         error: error instanceof Error ? error.message : 'Unknown error',
       },
     })
@@ -422,14 +388,12 @@ export async function getUserPasskeys(userId: string) {
   })
 }
 
-/** SECURITY: Users can only delete their own passkeys unless adminOverride is true */
+/** Any admin may delete any passkey. Returns the owner so the caller can end that user's sessions. */
 export async function deletePasskey(
-  userId: string,
-  credentialId: string,
-  adminOverride = false
-): Promise<{ success: boolean; error?: string }> {
+  actorUserId: string,
+  credentialId: string
+): Promise<{ success: boolean; ownerUserId?: string; error?: string }> {
   try {
-    // Verify ownership
     const credential = await prisma.passkeyCredential.findUnique({
       where: { id: credentialId },
       select: {
@@ -443,20 +407,6 @@ export async function deletePasskey(
       return { success: false, error: 'PassKey not found' }
     }
 
-    if (!adminOverride && credential.userId !== userId) {
-      // Log unauthorized deletion attempt
-      await logSecurityEvent({
-        type: 'PASSKEY_DELETE_UNAUTHORIZED',
-        severity: 'CRITICAL',
-        details: {
-          attemptedBy: userId,
-          credentialOwnerId: credential.userId,
-          credentialId,
-        },
-      })
-      return { success: false, error: 'Unauthorized' }
-    }
-
     await prisma.passkeyCredential.delete({
       where: { id: credentialId },
     })
@@ -465,16 +415,16 @@ export async function deletePasskey(
       type: 'PASSKEY_DELETED',
       severity: 'INFO',
       details: {
-        userId: credential.userId, // Log the actual owner's userId
-        deletedBy: adminOverride ? userId : credential.userId,
+        userId: credential.userId,
+        deletedBy: actorUserId,
         credentialId,
         deviceType: credential.deviceType,
         credentialName: credential.credentialName,
-        adminOverride,
+        adminOverride: credential.userId !== actorUserId,
       },
     })
 
-    return { success: true }
+    return { success: true, ownerUserId: credential.userId }
   } catch (error) {
     logError('[PASSKEY] Delete error:', error)
     return {

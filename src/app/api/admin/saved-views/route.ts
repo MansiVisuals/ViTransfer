@@ -2,8 +2,9 @@ import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db'
 import { requireApiAdmin } from '@/lib/auth'
 import { rateLimit } from '@/lib/rate-limit'
-import { createSavedViewSchema, validateRequest } from '@/lib/validation'
+import { createSavedViewSchema, validateRequest, safeParseBody } from '@/lib/validation'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
+import { logError } from '@/lib/logging'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -30,7 +31,8 @@ export async function GET(request: NextRequest) {
       select: { id: true, name: true, state: true, createdAt: true },
     })
     return NextResponse.json({ views })
-  } catch {
+  } catch (error) {
+    logError('[SAVED_VIEWS] Failed to list saved views:', error)
     return NextResponse.json(
       { error: projectMessages.unableToProcessRequest || 'Unable to process request' },
       { status: 500 }
@@ -54,7 +56,9 @@ export async function POST(request: NextRequest) {
   if (rateLimitResult) return rateLimitResult
 
   try {
-    const body = await request.json()
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data
     const validation = validateRequest(createSavedViewSchema, body)
     if (!validation.success) {
       return NextResponse.json({ error: validation.error, details: validation.details }, { status: 400 })
@@ -78,7 +82,8 @@ export async function POST(request: NextRequest) {
       select: { id: true, name: true, state: true, createdAt: true },
     })
     return NextResponse.json({ view })
-  } catch {
+  } catch (error) {
+    logError('[SAVED_VIEWS] Failed to create saved view:', error)
     return NextResponse.json(
       { error: projectMessages.unableToProcessRequest || 'Unable to process request' },
       { status: 500 }

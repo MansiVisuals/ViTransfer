@@ -6,6 +6,9 @@ import { getAutoApproveProject } from '@/lib/settings'
 import { rateLimit } from '@/lib/rate-limit'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError, logMessage } from '@/lib/logging'
+import { safeParseBody } from '@/lib/validation'
+import { everyVideoGroupApproved } from '@/lib/video-groups'
+import { queueCleanPreview } from '@/lib/queue'
 
 export const runtime = 'nodejs'
 
@@ -64,30 +67,17 @@ export async function GET(
   }
 }
 
-async function checkAllVideosApproved(projectId: string): Promise<boolean> {
-  const allVideos = await prisma.video.findMany({
-    where: { projectId },
-    select: { approved: true, name: true }
-  })
-
-  const videosByName = allVideos.reduce((acc: Record<string, any[]>, video) => {
-    if (!acc[video.name]) acc[video.name] = []
-    acc[video.name].push(video)
-    return acc
-  }, {})
-
-  return Object.values(videosByName).every((versions: any[]) =>
-    versions.some(v => v.approved)
-  )
-}
-
 async function updateProjectStatus(
   projectId: string,
   videoId: string,
   approved: boolean,
   currentStatus: string
 ): Promise<void> {
-  const allApproved = await checkAllVideosApproved(projectId)
+  const allVideos = await prisma.video.findMany({
+    where: { projectId },
+    select: { approved: true, name: true }
+  })
+  const allApproved = everyVideoGroupApproved(allVideos)
 
   const autoApprove = await getAutoApproveProject()
 
@@ -132,10 +122,14 @@ export async function PATCH(
   }, 'video-update')
   if (rateLimitResult) return rateLimitResult
 
+  let isApprovalUpdate = false
+
   try {
     const { id } = await params
-    const body = await request.json()
-    const { approved, name, versionLabel } = body
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const { approved, name, versionLabel } = parsedBody.data ?? {}
+    isApprovalUpdate = approved !== undefined
 
     if (approved !== undefined && typeof approved !== 'boolean') {
       return NextResponse.json(
@@ -174,20 +168,6 @@ export async function PATCH(
   return NextResponse.json({ error: videoMessages.videoNotFoundApi || 'Video not found' }, { status: 404 })
     }
 
-    if (approved) {
-      await prisma.video.updateMany({
-        where: {
-          projectId: video.projectId,
-          name: video.name,
-          id: { not: id },
-        },
-        data: {
-          approved: false,
-          approvedAt: null,
-        },
-      })
-    }
-
     const updateData: any = {}
 
     if (approved !== undefined) {
@@ -203,14 +183,45 @@ export async function PATCH(
       updateData.versionLabel = versionLabel.trim()
     }
 
-    await prisma.video.update({
-      where: { id },
-      data: updateData
-    })
+    if (approved) {
+      // One transaction, so two concurrent approvals of different versions cannot both win
+      await prisma.$transaction([
+        prisma.video.updateMany({
+          where: {
+            projectId: video.projectId,
+            name: video.name,
+            id: { not: id },
+          },
+          data: {
+            approved: false,
+            approvedAt: null,
+          },
+        }),
+        prisma.video.update({
+          where: { id },
+          data: updateData
+        }),
+      ])
+    } else {
+      await prisma.video.update({
+        where: { id },
+        data: updateData
+      })
+    }
 
     if (approved !== undefined) {
       logMessage(`[VIDEO-APPROVAL] Admin toggled approval for video ${id} to ${approved}`)
       await updateProjectStatus(video.projectId, id, approved, video.project.status)
+
+      if (approved && !video.approved) {
+        try {
+          if (await queueCleanPreview(video.project, video)) {
+            logMessage(`[VIDEO-APPROVAL] Queued clean preview generation for video ${id}`)
+          }
+        } catch (queueError) {
+          logError('[VIDEO-APPROVAL] Failed to queue clean preview job:', queueError)
+        }
+      }
 
       // Admin-toggled approvals don't send email notifications (only client-initiated ones do)
       logMessage('[VIDEO-APPROVAL] Admin approval - emails NOT sent (by design)')
@@ -218,8 +229,13 @@ export async function PATCH(
 
     return NextResponse.json({ success: true })
   } catch (error) {
+    logError('Error updating video:', error)
     return NextResponse.json(
-      { error: videoMessages.failedToUpdateVideoApproval || 'Failed to update video approval' },
+      {
+        error: isApprovalUpdate
+          ? messages?.projects?.failedToUpdateVideoApproval || 'Failed to update video approval'
+          : videoMessages.failedToUpdateName || 'Failed to update video name'
+      },
       { status: 500 }
     )
   }
@@ -259,29 +275,38 @@ export async function DELETE(
     }
 
     try {
-      // Only delete asset files if no other assets share the same storage path
-      for (const asset of video.assets) {
-        const sharedCount = await prisma.videoAsset.count({
+      // An asset file copied to another video stays until its last record is gone
+      const assetPaths = Array.from(new Set(video.assets.map((asset) => asset.storagePath)))
+      const pathsUsedElsewhere = new Set<string>()
+      if (assetPaths.length > 0) {
+        const sharedAssets = await prisma.videoAsset.findMany({
           where: {
-            storagePath: asset.storagePath,
-            id: { not: asset.id },
+            storagePath: { in: assetPaths },
+            videoId: { not: id },
           },
+          select: { storagePath: true },
+          distinct: ['storagePath'],
         })
+        for (const sharedAsset of sharedAssets) pathsUsedElsewhere.add(sharedAsset.storagePath)
+      }
 
-        if (sharedCount === 0) {
-          await deleteFile(asset.storagePath)
+      const filesToDelete = [
+        ...assetPaths.filter((assetPath) => !pathsUsedElsewhere.has(assetPath)),
+        video.originalStoragePath,
+        video.preview2160Path,
+        video.preview1080Path,
+        video.preview720Path,
+        video.cleanPreview2160Path,
+        video.cleanPreview1080Path,
+        video.cleanPreview720Path,
+      ]
+      for (const filePath of filesToDelete) {
+        if (!filePath) continue
+        try {
+          await deleteFile(filePath)
+        } catch (error) {
+          logError(`Failed to delete ${filePath} for video ${video.id}:`, error)
         }
-      }
-
-      if (video.originalStoragePath) {
-        await deleteFile(video.originalStoragePath)
-      }
-
-      if (video.preview1080Path) {
-        await deleteFile(video.preview1080Path)
-      }
-      if (video.preview720Path) {
-        await deleteFile(video.preview720Path)
       }
 
       if (video.thumbnailPath) {
@@ -315,6 +340,7 @@ export async function DELETE(
       message: videoMessages.videoDeletedSuccessfully || 'Video and all related files deleted successfully',
     })
   } catch (error) {
+    logError('Error deleting video:', error)
     return NextResponse.json(
       { error: videoMessages.failedToDeleteVideoApi || 'Failed to delete video' },
       { status: 500 }

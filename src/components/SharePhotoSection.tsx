@@ -28,7 +28,7 @@ interface SharePhotoSectionProps {
 export default function SharePhotoSection({ projectId, shareToken, allowPhotoDownload, viewMode = 'grid', onAlbumCount, onOpenAlbum }: SharePhotoSectionProps) {
   const t = useTranslations('photos')
 
-  const { albums, albumsLoading: loading, downloadZip, downloading } = useAlbumGallery({
+  const { albums, albumsLoading: loading, downloadZip, downloading, downloadError } = useAlbumGallery({
     projectId,
     shareToken,
     onAlbumCount,
@@ -57,6 +57,11 @@ export default function SharePhotoSection({ projectId, shareToken, allowPhotoDow
               {downloading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
               <span className="hidden sm:inline">{t('downloadAllAlbums', { count: albums.length })}</span>
             </Button>
+          )}
+          {downloadError !== null && (
+            <p role="alert" className="w-full text-xs text-destructive text-right">
+              {downloadError || t('failedToGenerateDownloadLink')}
+            </p>
           )}
         </div>
 

@@ -7,6 +7,98 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > IMPORTANT FOR DOCKER USERS: Starting with v1.0.0, the ViTransfer Docker image moved from `crypt010/vitransfer` to `mansivisuals/vitransfer`. If you are upgrading an existing install, update your Docker Compose, Quadlet, and manual `docker pull` or `podman pull` commands to use the new repository.
 
+## [1.4.13] - 2026-12-30
+
+Security, reliability and cleanup pass across the app, the worker and the container setup.
+
+### Action required
+- Recipient portal: set **App Domain** in Admin Settings. Without it no portal sign-in emails are sent.
+- Quadlet: do not overwrite `vitransfer-postgres.container` on an existing install. The new file sets `PGDATA` to a subfolder, so Postgres would start with an empty database.
+- Quadlet: change `Restart=unless-stopped` to `Restart=always` in your units; systemd ignores the old value.
+- API scripts: replace calls to the endpoints listed under Removed. Downloads go through `/api/videos/[id]/download-token` and `/api/videos/[id]/assets/download-zip-token`.
+- Optional: update your compose file for the new worker health check. Tuning variables already in your `.env` take effect once you do.
+
+### Added
+- Worker container health check that follows a heartbeat file, in the three compose files and the quadlet unit.
+- Optional tuning variables are passed through by the compose files: `REDIS_DB`, `S3_SERVER_MULTIPART_CONCURRENCY`, `TRANSFER_STREAM_HWM_MB`, `TRANSFER_STREAM_CHUNK_MB`, `CPU_THREADS`, `WORKER_CONCURRENCY`, `FFMPEG_THREADS_PER_JOB`, `FFMPEG_PRESET`, `DEBUG_EXTERNAL_NOTIFICATIONS`.
+- `SHARE_TOKEN_SECRET` on the worker service in `docker-compose.yml`.
+- The video upload dialog runs three uploads at a time and queues the rest.
+- `.ai` and `.fcpbundle` are accepted as assets.
+- FFmpeg and LibRaw processes that stop making progress are ended and the job fails without retries.
+
+### Changed
+- Scheduled notification summaries go out at their slot: a comment that arrives after an empty slot waits for the next one.
+- Recipient portal sign-in links are sent only when App Domain is set in Admin Settings.
+- Endpoints reachable without an admin session are rate limited per client address instead of address + browser.
+- "Comments on the latest version only" and "no comments after approval" are enforced by the API as well as the share page.
+- A share link no longer carries the other recipients' email addresses; comments, uploads and approvals are attributed to the recipient of the share session.
+- One-time code, password reset and portal link requests answer the same way after 1–2 seconds whether or not the address is known.
+- Login matches the email address case-insensitively.
+- A token refresh that fails on a network or server error keeps the admin session; refresh is serialised across tabs and inactivity is shared between them.
+- A changed browser signature on refresh ends that session only.
+- External notifications retry only the destinations that failed.
+- Sessions on a share link are limited in how many unfinished uploads they hold.
+- Stream tokens past half their lifetime are replaced when requested again.
+- Admin approval of a video queues its clean preview, as client approval does.
+- H.264 level is chosen by the encoder instead of fixed at 4.1.
+- Container: migrations and readiness probes run as the app user; `openssl-dev` is no longer installed.
+- Quadlet: the shared uploads volume uses `:z`, units use `Restart=always`, Postgres sets `PGDATA`, `TZ` can be set, and passwords are generated as hex.
+- Pages are served `noindex`; brand icons are cached for 5 minutes; the language toggle shows the admin default language.
+- `/admin/users/new`, `/admin/users/[id]` and `/admin/projects/new` redirect to the list pages, which hold these forms as dialogs.
+- `SECURITY.md`: fixes ship in the latest release only.
+
+### Fixed
+- Revision limit was not enforced.
+- Deleting a video left its 4K and clean previews in storage.
+- Videos whose job stalled stayed in processing; failed processing now stores a short error message.
+- Interrupted TUS uploads were never cleaned up in Docker.
+- Admin S3 uploads longer than the access token lifetime failed; pause and resume now work in S3 mode.
+- Cancelling or removing an upload left its record behind; a stale resume entry blocked a new upload of the same file.
+- Adding files failed on plain-HTTP installs.
+- Variable frame rate sources could be stored with a frame rate in the hundreds.
+- Failed external notification, digest and due-date reminder deliveries were retried as a whole or not at all.
+- Asset uploads with a category the server does not define, and Illustrator files, were marked invalid by the worker.
+- `.tif`, `.psd`, `.eps`, `.md` and `.fcpxml` assets were offered by the UI and refused by the API.
+- Approval emails mentioned watermarks on projects that have none.
+- Comment timestamp links landed one frame late; names with accents and text such as `tone=` were rejected.
+- A comment that failed to send lost its text, drawing and attachments.
+- The player drew comment markers from other versions and kept keyboard shortcuts active behind the comparison view.
+- The share page stayed on "Loading" for archived, missing or rate-limited links.
+- Theme and accent colour flashed on load.
+- The settings form could save defaults over stored values when submitted before it had loaded.
+- Due dates shifted by a day in some time zones; calendar month navigation skipped short months.
+- Security events paging and filters; a bad `?sort=` value broke the dashboard.
+- Notify dialog listed the wrong recipients and reported failed emails as sent.
+- Notification destinations could not be saved with newer event types.
+- Passkey dialog showed the previous user's passkeys; deleting another admin's passkey signed out the wrong user.
+- Copy buttons showed success when the clipboard was unavailable.
+- Email placeholders inside user-supplied text were expanded, and `$` sequences were altered.
+
+### Removed
+- Unused endpoints: `/api/settings/theme`, `/api/settings/default-quality`, `/api/settings/notifications/logs`, `PATCH /api/settings/email-templates/[type]`, `/api/videos/[id]/download`, `/api/videos/[id]/assets/download-zip`, the cron stub.
+- `worker.mjs`, `NEXT_PUBLIC_TUS_ENDPOINT` and `NEXT_PUBLIC_STORAGE_PROVIDER` from `.env.example`, `APP_PORT` from the quadlet app unit.
+- Email-based passkey sign-in options (sign-in is usernameless), role changes in the user API, service worker fetch and message handlers.
+- Unused components, props, CSS classes, exports and 79 translation keys.
+
+### Security
+- Login `returnUrl` could redirect off-site.
+- Share sessions were not revoked with analytics off; archived projects were reachable through share endpoints; the password endpoint ignored the project's auth mode; guests received download-capable tokens.
+- Zip and album tokens survived a share session revocation.
+- Uploads: a request could name more than one target, overwrite a finished upload, or bypass the file type list when the record was created.
+- Request bodies are size-capped on every JSON route.
+- Lockout counters for login, share passwords and one-time codes are updated atomically.
+- Passkey challenges and device codes are single-use under concurrent requests; the passkey signature counter is checked.
+- A completed password reset invalidates older reset links.
+- Portal sign-in links are built from App Domain, not from request headers.
+- The settings API returned the encrypted VAPID private key.
+- Hotlink protection matched hosts by substring.
+- Comment replies could be attached to another project's thread.
+- The Apprise runner no longer inherits application secrets from the environment.
+- Stored file types are normalised before being used as a response content type; inline-served client uploads are sandboxed.
+- Compressed IPv6 addresses were not anonymised.
+- CI: `workflow_dispatch` inputs are passed through the environment and validated.
+- Bump parse5 to 8.1.1, domutils to 4.1.2 and minimatch to 11.0.31
+
 ## [1.4.12] - 2026-12-21
 
 Security release: dependency updates.

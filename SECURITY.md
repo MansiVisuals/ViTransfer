@@ -2,13 +2,12 @@
 
 ## Supported Versions
 
-Currently supported versions with security updates:
+Security fixes ship in the weekly release and are not backported. Upgrade to the latest release to receive them.
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 0.6.x   | :white_check_mark: |
-| 0.5.x   | :white_check_mark: |
-| < 0.5.0 | :x:                |
+| Version        | Supported          |
+| -------------- | ------------------ |
+| Latest release | :white_check_mark: |
+| Older releases | :x:                |
 
 ## Reporting a Vulnerability
 
@@ -22,7 +21,7 @@ We will respond to your report within 48 hours and provide a timeline for a fix.
 
 ### Authentication & Sessions
 - **Bearer-only authentication** (v0.6.0+): admin and share flows use Authorization headers only; browser-managed credentials are not trusted.
-- **Access/refresh tokens** returned in JSON; refresh stored in sessionStorage, access kept in memory.
+- **Access/refresh tokens** returned in JSON; refresh stored in localStorage, access kept in memory.
 - **15-minute inactivity timeout** with automatic logout
 - **Session monitoring** with warning notifications before logout
 - **Token rotation** on each refresh to prevent replay attacks
@@ -41,14 +40,13 @@ We will respond to your report within 48 hours and provide a timeline for a fix.
 - **Hotlink protection** to prevent unauthorized embedding
 - **Watermarking** on preview videos
 - **Time-limited access tokens** (15 minutes)
-- **Session binding** for video access tokens
+- **Session-scoped video access tokens**, revoked together with the share session that requested them
 
 ### Data Protection
 - **Encrypted passwords** stored in database
-- **Database context isolation** for multi-tenancy
 - **Input validation** using Zod schemas
 - **Comment sanitization** to prevent XSS attacks
-- **Content Security Policy** headers (nonce-based, no unsafe-inline/eval)
+- **Content Security Policy** headers (nonce-based scripts, no unsafe-inline/eval for scripts)
 
 ### Rate Limiting
 - **API endpoint rate limiting** (60 requests/minute for most endpoints)
@@ -75,7 +73,7 @@ We will respond to your report within 48 hours and provide a timeline for a fix.
 ### Defense in Depth
 - Container isolation
 - Input validation on all uploads
-- Rate limiting on all endpoints
+- Rate limiting on authentication, share and admin API endpoints
 - File type restrictions
 - Health checks and monitoring
 

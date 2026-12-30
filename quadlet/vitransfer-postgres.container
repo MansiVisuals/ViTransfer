@@ -16,6 +16,8 @@ Environment=POSTGRES_USER=vitransfer
 Environment=POSTGRES_PASSWORD=CHANGE_THIS_PASSWORD
 Environment=POSTGRES_DB=vitransfer
 Environment=POSTGRES_INITDB_ARGS=--encoding=UTF8 --locale=C
+# postgres:18 refuses to initialise at the mount root
+Environment=PGDATA=/var/lib/postgresql/data/pgdata
 
 # Volumes - bind mount to /podman/vitransfer
 Volume=/podman/vitransfer/postgres-data:/var/lib/postgresql/data:Z
@@ -35,7 +37,7 @@ SecurityLabelDisable=true
 NoNewPrivileges=true
 
 [Service]
-Restart=unless-stopped
+Restart=always
 TimeoutStartSec=900
 
 [Install]

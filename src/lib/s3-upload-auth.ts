@@ -27,7 +27,7 @@ interface S3AuthFailure {
   errorResponse: NextResponse
 }
 
-export type S3AuthResult = S3AuthSuccess | S3AuthShareSuccess | S3AuthFailure
+type S3AuthResult = S3AuthSuccess | S3AuthShareSuccess | S3AuthFailure
 
 /**
  * Authenticate the request and verify upload ownership.
@@ -47,10 +47,16 @@ export async function verifyS3UploadAccess(
   const { videoId, assetId, projectUploadId, photoId } = target
   const requireUploadPermission = options.requireUploadPermission ?? false
 
-  if (!videoId && !assetId && !projectUploadId && !photoId) {
+  // Exactly one target: ownership is verified for a single record, so a second id would be written unchecked.
+  // The ids come from a JSON body, so anything but a string is rejected here.
+  const targetIds: unknown[] = [videoId, assetId, projectUploadId, photoId]
+  if (
+    targetIds.some((id) => id != null && typeof id !== 'string') ||
+    targetIds.filter(Boolean).length !== 1
+  ) {
     return {
       errorResponse: NextResponse.json(
-        { error: 'Missing required field: videoId, assetId, projectUploadId, or photoId' },
+        { error: 'Exactly one of videoId, assetId, projectUploadId, or photoId is required' },
         { status: 400 }
       ),
     }
@@ -68,7 +74,8 @@ export async function verifyS3UploadAccess(
   if (!isAdmin) {
     const sharePayload = await verifyShareToken(bearer)
     if (!sharePayload) {
-      return { errorResponse: NextResponse.json({ error: 'Access denied' }, { status: 403 }) }
+      // 401, not 403: an expired admin token lands here and the client refreshes on 401
+      return { errorResponse: NextResponse.json({ error: 'Authentication required' }, { status: 401 }) }
     }
 
     // Share tokens cannot touch video or photo uploads (admin-only)
@@ -93,10 +100,14 @@ export async function verifyS3UploadAccess(
     if (projectUploadId) {
       const projectUpload = await prisma.projectUpload.findUnique({
         where: { id: projectUploadId },
-        select: { storagePath: true, projectId: true, uploadedBySessionId: true },
+        select: { storagePath: true, projectId: true, uploadedBySessionId: true, uploadCompletedAt: true },
       })
       if (!projectUpload) {
         return { errorResponse: NextResponse.json({ error: 'Upload record not found' }, { status: 404 }) }
+      }
+      // A share client may not replace a file that already finished uploading
+      if (requireUploadPermission && projectUpload.uploadCompletedAt) {
+        return { errorResponse: NextResponse.json({ error: 'Upload already completed' }, { status: 409 }) }
       }
       if (projectUpload.projectId !== sharePayload.projectId) {
         return { errorResponse: NextResponse.json({ error: 'Upload does not belong to your project' }, { status: 403 }) }
@@ -124,11 +135,15 @@ export async function verifyS3UploadAccess(
           storagePath: true,
           uploadedBy: true,
           uploadedBySessionId: true,
+          uploadCompletedAt: true,
           video: { select: { projectId: true } },
         },
       })
       if (!asset) {
         return { errorResponse: NextResponse.json({ error: 'Asset record not found' }, { status: 404 }) }
+      }
+      if (requireUploadPermission && asset.uploadCompletedAt) {
+        return { errorResponse: NextResponse.json({ error: 'Upload already completed' }, { status: 409 }) }
       }
       if (asset.uploadedBy !== 'client') {
         return { errorResponse: NextResponse.json({ error: 'Access denied' }, { status: 403 }) }

@@ -35,7 +35,6 @@ export async function POST(
     const accessCheck = await verifyProjectAccess(
       request,
       video.project.id,
-      video.project.sharePassword,
       video.project.authMode,
       {
         requireVideoAccess: true,
@@ -44,7 +43,8 @@ export async function POST(
       }
     )
 
-    if (!accessCheck.authorized) {
+    const sessionId = accessCheck.shareTokenSessionId
+    if (!accessCheck.authorized || !sessionId) {
       return NextResponse.json({ error: videoMessages.unauthorizedApi || 'Unauthorized' }, { status: 403 })
     }
 
@@ -66,8 +66,7 @@ export async function POST(
       }
     }
 
-    // Generate video access token; tag admin sessions to avoid analytics inflation
-    const sessionId = accessCheck.shareTokenSessionId || (accessCheck.isAdmin ? `admin:${Date.now()}` : `guest:${Date.now()}`)
+    // Generate video access token; admin sessions carry an admin: session id, which keeps them out of analytics
     const token = await generateVideoAccessToken(
       videoId,
       video.project.id,

@@ -24,7 +24,7 @@ function stringifyLogPart(value: unknown): string {
 function formatLogParts(parts: unknown[]): string {
   return parts
     .filter((part) => part !== undefined)
-    .map((part) => sanitizeLogValue(stringifyLogPart(part)))
+    .map(stringifyLogPart)
     .join(' ')
 }
 
@@ -46,6 +46,7 @@ export function formatErrorForLog(error: unknown): string {
 
 const isServer = typeof process !== 'undefined' && typeof process.stdout?.write === 'function'
 
+// The only place a line is sanitized; callers pass unsanitized text.
 function writeStdout(line: string): void {
   if (!isServer) return
   process.stdout.write(sanitizeLogValue(line) + '\n')
@@ -57,25 +58,25 @@ function writeStderr(line: string): void {
 }
 
 export function logMessage(message: string, ...extra: unknown[]): void {
-  writeStdout(sanitizeLogValue(formatLogParts([message, ...extra])))
+  writeStdout(formatLogParts([message, ...extra]))
 }
 
 export function logWarn(message: string, ...extra: unknown[]): void {
-  writeStderr(sanitizeLogValue(formatLogParts([message, ...extra])))
+  writeStderr(formatLogParts([message, ...extra]))
 }
 
 export function logError(message: string, error?: unknown, ...extra: unknown[]): void {
   const sanitizedMessage = sanitizeLogValue(message).replace(/:\s*$/, '')
 
   if (error === undefined && extra.length === 0) {
-    writeStderr(sanitizeLogValue(sanitizedMessage))
+    writeStderr(sanitizedMessage)
     return
   }
 
   if (extra.length === 0) {
-    writeStderr(sanitizeLogValue(`${sanitizedMessage}: ${formatErrorForLog(error)}`))
+    writeStderr(`${sanitizedMessage}: ${formatErrorForLog(error)}`)
     return
   }
 
-  writeStderr(sanitizeLogValue(formatLogParts([`${sanitizedMessage}:`, error, ...extra])))
+  writeStderr(formatLogParts([`${sanitizedMessage}:`, error, ...extra]))
 }

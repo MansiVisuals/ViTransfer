@@ -1,6 +1,9 @@
 import { Worker, Queue } from 'bullmq'
+import fs from 'fs'
+import path from 'path'
 import { VideoProcessingJob, AssetProcessingJob, ProjectUploadProcessingJob, ExternalNotificationJob, PhotoProcessingJob } from '../lib/queue'
 import { initStorage } from '../lib/storage'
+import { prisma } from '../lib/db'
 import { runCleanup } from '../lib/upload-cleanup'
 import { getRedisForQueue, closeRedisConnection } from '../lib/redis'
 import { getCpuAllocation, logCpuAllocation } from '../lib/cpu-config'
@@ -13,13 +16,24 @@ import { processClientNotifications } from './client-notifications'
 import { processExternalNotificationJob } from './external-notifications/processExternalNotificationJob'
 import { createCleanPreviewWorker } from './clean-preview-processor'
 import { processDueDateReminders } from './due-date-reminders'
-import { cleanupOldTempFiles, ensureTempDir } from './cleanup'
+import { TEMP_DIR, cleanupOldTempFiles, ensureTempDir } from './cleanup'
 import { runPreviewThumbnailBackfill } from './backfill'
 import { logError, logMessage } from '../lib/logging'
 
 const DEBUG = process.env.DEBUG_WORKER === 'true'
 const ONE_HOUR_MS = 60 * 60 * 1000
 const SIX_HOURS_MS = 6 * 60 * 60 * 1000
+
+// The container health check reads the age of this file. Keep the path and the
+// interval in step with the worker health checks in the compose files and the quadlet unit.
+const HEARTBEAT_FILE = path.join(TEMP_DIR, 'worker-heartbeat')
+const HEARTBEAT_INTERVAL_MS = 30_000
+
+function writeHeartbeat() {
+  fs.promises.writeFile(HEARTBEAT_FILE, new Date().toISOString()).catch((error) => {
+    logError('[WORKER] Failed to write heartbeat file', error)
+  })
+}
 
 async function main() {
   logMessage('[WORKER] Initializing video processing worker...')
@@ -37,6 +51,8 @@ async function main() {
 
   // Ensure temp directory exists
   ensureTempDir()
+
+  writeHeartbeat()
 
   // Initialize storage
   if (DEBUG) {
@@ -83,6 +99,14 @@ async function main() {
 
   worker.on('failed', (job, err) => {
     logError(`[WORKER ERROR] Job ${job?.id} failed`, err)
+    // A job that fails for stalling never reaches the processor's own error
+    // handling, so the video would otherwise stay PROCESSING.
+    if (job?.data?.videoId) {
+      prisma.video.updateMany({
+        where: { id: job.data.videoId, status: 'PROCESSING' },
+        data: { status: 'ERROR', processingError: err instanceof Error ? err.message : 'Processing failed' },
+      }).catch((dbError) => logError('[WORKER ERROR] Failed to mark video as ERROR', dbError))
+    }
     if (DEBUG) {
       logMessage(`[WORKER DEBUG] Job failure details: ${JSON.stringify({
         jobId: job?.id,
@@ -211,9 +235,7 @@ async function main() {
   // Create worker to process external notification jobs (Apprise)
   const externalNotificationWorker = new Worker<ExternalNotificationJob>(
     'external-notifications',
-    async (job) => {
-      await processExternalNotificationJob(job.data, String(job.id ?? 'unknown'))
-    },
+    processExternalNotificationJob,
     {
       connection: getRedisForQueue(),
       concurrency: 5,
@@ -245,6 +267,20 @@ async function main() {
 
   logMessage('[WORKER] Clean preview worker started')
 
+  // A worker whose loop has ended takes no more jobs, so the heartbeat stops with it
+  const jobWorkers = [
+    worker,
+    assetWorker,
+    projectUploadWorker,
+    photoWorker,
+    notificationWorker,
+    externalNotificationWorker,
+    cleanPreviewWorker,
+  ]
+  const heartbeatInterval = setInterval(() => {
+    if (jobWorkers.every((jobWorker) => jobWorker.isRunning())) writeHeartbeat()
+  }, HEARTBEAT_INTERVAL_MS)
+
   // Run cleanup on startup
   logMessage('Running initial TUS upload cleanup...')
   await runCleanup().catch((err) => {
@@ -275,13 +311,14 @@ async function main() {
   }, ONE_HOUR_MS)
 
   // Handle shutdown gracefully
-  process.on('SIGTERM', async () => {
-    logMessage('SIGTERM received, closing workers...')
+  const shutdown = async (signal: string) => {
+    logMessage(`${signal} received, closing workers...`)
     clearInterval(tusCleanupInterval)
     clearInterval(tempCleanupInterval)
     await Promise.all([
       worker.close(),
       assetWorker.close(),
+      projectUploadWorker.close(),
       photoWorker.close(),
       notificationWorker.close(),
       externalNotificationWorker.close(),
@@ -290,26 +327,13 @@ async function main() {
     ])
     await closeRedisConnection()
     logMessage('Redis connection closed')
+    clearInterval(heartbeatInterval)
+    await fs.promises.rm(HEARTBEAT_FILE, { force: true }).catch(() => {})
     process.exit(0)
-  })
+  }
 
-  process.on('SIGINT', async () => {
-    logMessage('SIGINT received, closing workers...')
-    clearInterval(tusCleanupInterval)
-    clearInterval(tempCleanupInterval)
-    await Promise.all([
-      worker.close(),
-      assetWorker.close(),
-      photoWorker.close(),
-      notificationWorker.close(),
-      externalNotificationWorker.close(),
-      cleanPreviewWorker.close(),
-      notificationQueue.close(),
-    ])
-    await closeRedisConnection()
-    logMessage('Redis connection closed')
-    process.exit(0)
-  })
+  process.on('SIGTERM', () => shutdown('SIGTERM'))
+  process.on('SIGINT', () => shutdown('SIGINT'))
 }
 
 main().catch((err) => {

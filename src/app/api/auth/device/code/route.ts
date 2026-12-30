@@ -3,7 +3,7 @@ export const runtime = 'nodejs'
 
 import { NextRequest, NextResponse } from 'next/server'
 import { generateDeviceCode, storeDeviceCode } from '@/lib/device-code'
-import { rateLimit } from '@/lib/rate-limit'
+import { rateLimitByIp } from '@/lib/rate-limit'
 import { prisma } from '@/lib/db'
 import { logSecurityEvent } from '@/lib/video-access'
 import { getClientIpAddress } from '@/lib/utils'
@@ -34,7 +34,7 @@ export async function POST(request: NextRequest) {
   const authMessages = messages?.auth || {}
 
   // Rate limit: 10 requests per 10 minutes per IP
-  const rateLimitResult = await rateLimit(request, {
+  const rateLimitResult = await rateLimitByIp(request, {
     windowMs: 10 * 60 * 1000,
     maxRequests: 10,
     message: authMessages.tooManyDeviceCodeRequests || 'Too many device code requests. Please try again later.',
@@ -54,7 +54,7 @@ export async function POST(request: NextRequest) {
   try {
     const parsed = await safeParseBody(request)
     if (!parsed.success) return parsed.response
-    const { clientId } = parsed.data
+    const { clientId } = parsed.data ?? {}
 
     if (!clientId || !VALID_CLIENT_IDS.includes(clientId)) {
       return NextResponse.json(

@@ -22,6 +22,8 @@ import {
 } from './ui/select'
 import { UnapproveModal } from './UnapproveModal'
 import { apiPost, apiPatch, apiDelete } from '@/lib/api-client'
+import { copyToClipboard } from '@/lib/clipboard'
+import { dueDateToLocalDay } from '@/lib/due-date'
 
 interface Video {
   id: string
@@ -71,21 +73,6 @@ export default function ProjectActions({ project, videos, onRefresh, shareUrl = 
   // Filter only ready videos
   const readyVideos = videos.filter(v => v.status === 'READY')
 
-  // Check if all unique videos have at least one approved version
-  const videosByNameForApproval = readyVideos.reduce((acc, video) => {
-    if (!acc[video.name]) {
-      acc[video.name] = []
-    }
-    acc[video.name].push(video)
-    return acc
-  }, {} as Record<string, Video[]>)
-
-  const allVideosHaveApprovedVersion = Object.values(videosByNameForApproval).every((versions: Video[]) =>
-    versions.some(v => v.approved)
-  )
-
-  const canApproveProject = readyVideos.length > 0 && allVideosHaveApprovedVersion
-
   // Group videos by name
   const videosByName = readyVideos.reduce((acc, video) => {
     if (!acc[video.name]) {
@@ -94,6 +81,13 @@ export default function ProjectActions({ project, videos, onRefresh, shareUrl = 
     acc[video.name].push(video)
     return acc
   }, {} as Record<string, Video[]>)
+
+  // Check if all unique videos have at least one approved version
+  const allVideosHaveApprovedVersion = Object.values(videosByName).every((versions: Video[]) =>
+    versions.some(v => v.approved)
+  )
+
+  const canApproveProject = readyVideos.length > 0 && allVideosHaveApprovedVersion
 
   const videoNames = Object.keys(videosByName)
   const versionsForSelectedVideo = selectedVideoName ? videosByName[selectedVideoName] : []
@@ -165,7 +159,6 @@ export default function ProjectActions({ project, videos, onRefresh, shareUrl = 
         .then(() => {
           alert(t('approvedSuccessfully'))
           onRefresh?.()
-          router.refresh()
         })
         .catch(() => {
           alert(t('failedToApprove'))
@@ -194,7 +187,6 @@ export default function ProjectActions({ project, videos, onRefresh, shareUrl = 
           alert(`${t('unapprovedSuccessfully')} ${t('videosRemainApproved')}`)
         }
         onRefresh?.()
-        router.refresh()
       })
       .catch(() => {
         alert(t('failedToUnapprove'))
@@ -234,7 +226,6 @@ export default function ProjectActions({ project, videos, onRefresh, shareUrl = 
     apiDelete(`/api/projects/${project.id}`)
       .then(() => {
         router.push('/admin/projects')
-        router.refresh()
       })
       .catch(() => {
         alert(t('failedToDelete'))
@@ -259,7 +250,6 @@ export default function ProjectActions({ project, videos, onRefresh, shareUrl = 
       .then(() => {
         alert(action === 'archive' ? t('archivedSuccessfully') : t('unarchivedSuccessfully'))
         onRefresh?.()
-        router.refresh()
       })
       .catch(() => {
         alert(action === 'archive' ? t('failedToArchive') : t('failedToUnarchive'))
@@ -335,15 +325,13 @@ export default function ProjectActions({ project, videos, onRefresh, shareUrl = 
 
           {/* Due Date */}
           {(project as any).dueDate && (() => {
-            const due = new Date((project as any).dueDate)
+            const dueDay = dueDateToLocalDay((project as any).dueDate)
             const today = new Date()
-            // Compare using UTC dates to avoid timezone shifts
             today.setHours(0, 0, 0, 0)
-            const dueDay = new Date(due.getFullYear(), due.getMonth(), due.getDate())
             const diffDays = Math.round((dueDay.getTime() - today.getTime()) / 86400000)
             const isCompleted = project.status === 'APPROVED' || project.status === 'ARCHIVED' || project.status === 'SHARE_ONLY'
             const colorClass = isCompleted ? '' : diffDays < 0 ? 'text-destructive' : diffDays <= 1 ? 'text-warning' : diffDays <= 7 ? 'text-primary' : ''
-            const dateStr = due.toLocaleDateString(locale, { year: 'numeric', month: 'short', day: 'numeric' })
+            const dateStr = dueDay.toLocaleDateString(locale, { year: 'numeric', month: 'short', day: 'numeric' })
 
             return (
               <div className="pb-3 border-b border-border">
@@ -376,8 +364,8 @@ export default function ProjectActions({ project, videos, onRefresh, shareUrl = 
                 />
                 <div className="flex gap-2">
                   <Button 
-                    onClick={() => {
-                      navigator.clipboard.writeText(shareUrl)
+                    onClick={async () => {
+                      if (!(await copyToClipboard(shareUrl))) return
                       setLinkCopied(true)
                       setTimeout(() => setLinkCopied(false), 2000)
                     }} 

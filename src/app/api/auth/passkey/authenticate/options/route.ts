@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { generatePasskeyAuthenticationOptions } from '@/lib/passkey'
 import { isPasskeyConfigured } from '@/lib/settings'
-import { checkRateLimit } from '@/lib/rate-limit'
-import { safeParseBodyTolerant } from '@/lib/validation'
+import { checkRateLimit, rateLimitByIp } from '@/lib/rate-limit'
 import { getClientIpAddress } from '@/lib/utils'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
@@ -19,15 +18,13 @@ export const runtime = 'nodejs'
  *
  * SECURITY:
  * - No authentication required (this is the login endpoint)
- * - Rate limiting applied (same as regular login)
+ * - Rate limited per IP, and refused while the IP is locked out of login
  * - Generates challenge and stores in Redis (5-min TTL)
  * - Challenge is one-time use (deleted after verification)
  *
- * Body:
- * - email?: string (optional for usernameless auth)
- *
  * Returns:
  * - PublicKeyCredentialRequestOptions for browser
+ * - sessionId to send back with the verification request
  */
 export async function POST(request: NextRequest) {
   const locale = await getConfiguredLocale().catch(() => 'en')
@@ -35,14 +32,15 @@ export async function POST(request: NextRequest) {
   const authMessages = messages?.auth || {}
 
   try {
-    // Parse request body early to get email for rate limiting
-    const parsed = await safeParseBodyTolerant(request)
-    if (!parsed.success) return parsed.response
-    const { email } = parsed.data
+    // Every call stores a challenge in Redis.
+    const rateLimitResult = await rateLimitByIp(request, {
+      windowMs: 60 * 1000,
+      maxRequests: 30,
+      message: authMessages.tooManyRequestsTryAgainLater || 'Too many requests. Please try again later.',
+    }, 'passkey-auth-options')
+    if (rateLimitResult) return rateLimitResult
 
-    // SECURITY: Rate limit check (prevents DoS, email enumeration)
-    const rateLimitKey = email || getClientIpAddress(request)
-    const rateLimitCheck = await checkRateLimit(request, 'login', rateLimitKey)
+    const rateLimitCheck = await checkRateLimit(request, 'login', getClientIpAddress(request))
     if (rateLimitCheck.limited) {
       return NextResponse.json(
         {
@@ -68,11 +66,11 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    const { options, sessionId } = await generatePasskeyAuthenticationOptions(email)
+    const { options, sessionId } = await generatePasskeyAuthenticationOptions()
 
     return NextResponse.json({
       options,
-      sessionId, // Return sessionId for usernameless auth
+      sessionId,
     })
   } catch (error) {
     logError('[PASSKEY] Authentication options error:', error)

@@ -4,6 +4,7 @@ import { sendTestNotification } from '@/lib/push-notifications'
 import { rateLimit } from '@/lib/rate-limit'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
+import { safeParseBody } from '@/lib/validation'
 
 
 export const runtime = 'nodejs'
@@ -33,24 +34,26 @@ export async function POST(request: NextRequest) {
   if (rateLimitResult) return rateLimitResult
 
   try {
-    const body = await request.json()
-    const { subscriptionId } = body
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data
+    const { subscriptionId } = body ?? {}
 
-    if (!subscriptionId) {
+    if (!subscriptionId || typeof subscriptionId !== 'string') {
       return NextResponse.json(
         { error: webPushMessages.missingSubscriptionId || 'Missing subscriptionId' },
         { status: 400 }
       )
     }
 
-    const result = await sendTestNotification(subscriptionId)
+    const result = await sendTestNotification(subscriptionId, authResult.id)
 
     if (result.success) {
       return NextResponse.json({ success: true })
     } else {
       return NextResponse.json(
         { error: result.error || webPushMessages.failedToSendTestNotification || 'Failed to send test notification' },
-        { status: 500 }
+        { status: result.notFound ? 404 : 500 }
       )
     }
   } catch (error) {

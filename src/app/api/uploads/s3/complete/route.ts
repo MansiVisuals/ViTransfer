@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { safeParseBody } from '@/lib/validation'
 import { prisma } from '@/lib/db'
 import { isS3Mode } from '@/lib/storage'
-import { s3CompleteMultipartUpload } from '@/lib/s3-storage'
+import { s3CompleteMultipartUpload, s3DeleteFile, s3GetFileSize } from '@/lib/s3-storage'
 import { sanitizeContentType } from '@/lib/file-validation'
 import { verifyS3UploadAccess } from '@/lib/s3-upload-auth'
 import { videoQueue, getAssetQueue, getProjectUploadQueue, getPhotoQueue } from '@/lib/queue'
@@ -19,7 +20,9 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const body = await request.json()
+    const parsedBody = await safeParseBody(request, { maxBytes: 2 * 1024 * 1024 })
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data ?? {}
     const {
       uploadId,
       videoId,
@@ -162,6 +165,29 @@ export async function POST(request: NextRequest) {
 
     logMessage(`[S3 COMPLETE] Multipart upload complete for key: ${s3Key}`)
 
+    // Part URLs do not bind a length, so the assembled object can exceed the size declared at presign.
+    let storedSize = fileSize
+    try {
+      storedSize = await s3GetFileSize(s3Key)
+    } catch (sizeError) {
+      logError('[S3 COMPLETE] Could not read object size, keeping the declared size:', sizeError)
+    }
+
+    const appSettings = await prisma.settings.findUnique({
+      where: { id: 'default' },
+      select: { maxUploadSizeGB: true },
+    })
+    const maxUploadSizeGB = appSettings?.maxUploadSizeGB ?? 1
+    if (storedSize > maxUploadSizeGB * 1024 * 1024 * 1024) {
+      await s3DeleteFile(s3Key).catch((deleteError) => {
+        logError('[S3 COMPLETE] Failed to delete oversized object:', deleteError)
+      })
+      return NextResponse.json(
+        { error: `Upload exceeds maximum allowed size of ${maxUploadSizeGB} GB` },
+        { status: 413 }
+      )
+    }
+
     // ── Update DB and trigger worker (mirrors TUS onUploadFinish) ─────────────
     if (dbVideo) {
       await prisma.video.update({
@@ -183,7 +209,7 @@ export async function POST(request: NextRequest) {
         where: { id: dbAsset.id },
         data: {
           fileType: actualFileType,
-          fileSize: BigInt(fileSize),
+          fileSize: BigInt(storedSize),
           uploadCompletedAt: new Date(),
         },
       })
@@ -203,7 +229,7 @@ export async function POST(request: NextRequest) {
         where: { id: dbPhoto.id },
         data: {
           fileType: actualFileType,
-          fileSize: BigInt(fileSize),
+          fileSize: BigInt(storedSize),
           uploadCompletedAt: new Date(),
         },
       })
@@ -222,7 +248,7 @@ export async function POST(request: NextRequest) {
         where: { id: dbProjectUpload.id },
         data: {
           fileType: actualFileType,
-          fileSize: BigInt(fileSize),
+          fileSize: BigInt(storedSize),
           uploadCompletedAt: new Date(),
         },
       })

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { rateLimit } from '@/lib/rate-limit'
 import crypto from 'crypto'
-import { parseBearerToken, refreshAdminTokens, revokePresentedTokens } from '@/lib/auth'
+import { hashUserAgent, parseBearerToken, refreshAdminTokens } from '@/lib/auth'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
 
@@ -34,11 +34,9 @@ export async function POST(request: NextRequest) {
     }, `auth-refresh:${tokenHash}`)
     if (rateLimitResult) return rateLimitResult
 
-    const fingerprint = hashFingerprint(request.headers.get('user-agent') || 'unknown')
-    const tokens = await refreshAdminTokens({ refreshToken: presentedToken, fingerprintHash: fingerprint })
+    const tokens = await refreshAdminTokens({ refreshToken: presentedToken, fingerprintHash: hashUserAgent(request) })
 
     if (!tokens) {
-      await revokePresentedTokens({ refreshToken: presentedToken })
       return NextResponse.json({ error: authMessages.invalidOrExpiredRefreshToken || 'Invalid or expired refresh token' }, { status: 401 })
     }
 
@@ -62,8 +60,4 @@ export async function POST(request: NextRequest) {
 
 function hashToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('base64url')
-}
-
-function hashFingerprint(userAgent: string): string {
-  return crypto.createHash('sha256').update(userAgent).digest('base64url')
 }

@@ -1,4 +1,4 @@
-import { Job } from 'bullmq'
+import { Job, UnrecoverableError } from 'bullmq'
 import sharp from 'sharp'
 import { prisma } from '../lib/db'
 import { downloadFile, uploadFile } from '../lib/storage'
@@ -9,6 +9,7 @@ import fs from 'fs'
 import path from 'path'
 import { pipeline } from 'stream/promises'
 import { TEMP_DIR, trackJob, untrackJob } from './cleanup'
+import { toJobError } from './job-errors'
 import { logError, logMessage } from '../lib/logging'
 
 const THUMBNAIL_SIZE = 512 // longest edge in pixels
@@ -49,7 +50,7 @@ export async function processPhoto(job: Job<PhotoProcessingJob>) {
 
     const stats = fs.statSync(tempFilePath)
     if (stats.size === 0) {
-      throw new Error('Downloaded file is empty')
+      throw new UnrecoverableError('Downloaded file is empty')
     }
 
     // Validate magic bytes - photos must be a real image of an allowed type
@@ -68,7 +69,7 @@ export async function processPhoto(job: Job<PhotoProcessingJob>) {
         where: { id: photoId },
         data: { fileType: 'INVALID - ' + (detectedMime || 'unknown') },
       })
-      throw new Error(`File content is not an allowed photo type. Detected: ${detectedMime || 'unknown'}`)
+      throw new UnrecoverableError(`File content is not an allowed photo type. Detected: ${detectedMime || 'unknown'}`)
     }
 
     // Raws carry no browser-renderable image, so renditions come off a decoded
@@ -118,7 +119,7 @@ export async function processPhoto(job: Job<PhotoProcessingJob>) {
     logMessage(`[WORKER] Photo ${photoId} processed successfully (${photoMime}, ${metadata.width}x${metadata.height})`)
   } catch (error) {
     logError(`[WORKER ERROR] Photo processing failed for ${photoId}`, error)
-    throw error
+    throw toJobError(error)
   } finally {
     untrackJob(photoId)
     if (tempDir && fs.existsSync(tempDir)) {

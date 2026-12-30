@@ -6,12 +6,12 @@ import Link from 'next/link'
 import { Video, MessageSquare, ChevronRight, Calendar } from 'lucide-react'
 import type { ViewMode } from '@/components/ViewModeToggle'
 import { formatDate } from '@/lib/utils'
+import { dueDateToLocalDay } from '@/lib/due-date'
 import type { ProjectListItem } from '@/lib/projects-filter'
 
 interface ProjectsListProps {
   projects: ProjectListItem[]
   viewMode: ViewMode
-  emptyMessage?: React.ReactNode
 }
 
 const metricIconWrapperClassName = 'rounded-md p-1.5 flex-shrink-0 bg-foreground/5 dark:bg-foreground/10'
@@ -21,10 +21,9 @@ function getDueDateColor(dueDate: string, status: string): string {
   if (status === 'APPROVED' || status === 'ARCHIVED' || status === 'SHARE_ONLY') {
     return 'text-muted-foreground'
   }
-  const due = new Date(dueDate)
   const today = new Date()
   today.setHours(0, 0, 0, 0)
-  const dueDay = new Date(due.getFullYear(), due.getMonth(), due.getDate())
+  const dueDay = dueDateToLocalDay(dueDate)
   const diffDays = Math.round((dueDay.getTime() - today.getTime()) / 86400000)
   if (diffDays < 0) return 'text-destructive'
   if (diffDays <= 1) return 'text-warning'
@@ -32,7 +31,35 @@ function getDueDateColor(dueDate: string, status: string): string {
   return 'text-muted-foreground'
 }
 
-export default function ProjectsList({ projects, viewMode, emptyMessage }: ProjectsListProps) {
+function ProjectStatusBadge({ status }: { status: string }) {
+  const t = useTranslations('projects')
+  const labels: Record<string, string> = {
+    IN_REVIEW: t('statusInReview'),
+    APPROVED: t('statusApproved'),
+    SHARE_ONLY: t('statusShareOnly'),
+    ARCHIVED: t('statusArchived'),
+  }
+
+  return (
+    <span
+      className={`px-2 py-0.5 rounded-full text-xs font-medium whitespace-nowrap ${
+        status === 'APPROVED'
+          ? 'bg-success-visible text-success border-2 border-success-visible'
+        : status === 'SHARE_ONLY'
+          ? 'bg-info-visible text-info border-2 border-info-visible'
+        : status === 'IN_REVIEW'
+          ? 'bg-primary-visible text-primary border-2 border-primary-visible'
+        : status === 'ARCHIVED'
+          ? 'bg-muted text-muted-foreground border-2 border-muted'
+          : 'bg-muted text-muted-foreground border border-border'
+      }`}
+    >
+      {labels[status] || status}
+    </span>
+  )
+}
+
+export default function ProjectsList({ projects, viewMode }: ProjectsListProps) {
   const t = useTranslations('projects')
   const tc = useTranslations('common')
   const tn = useTranslations('nav')
@@ -42,7 +69,7 @@ export default function ProjectsList({ projects, viewMode, emptyMessage }: Proje
     return (
       <Card>
         <CardContent className="py-12 text-center">
-          <p className="text-muted-foreground">{emptyMessage || t('noMatchingProjects')}</p>
+          <p className="text-muted-foreground">{t('noMatchingProjects')}</p>
         </CardContent>
       </Card>
     )
@@ -69,21 +96,7 @@ export default function ProjectsList({ projects, viewMode, emptyMessage }: Proje
                         {t('clientLabel')} {displayName}
                       </CardDescription>
                     </div>
-                    <span
-                      className={`px-2 py-0.5 rounded-full text-xs font-medium whitespace-nowrap ${
-                        project.status === 'APPROVED'
-                          ? 'bg-success-visible text-success border-2 border-success-visible'
-                        : project.status === 'SHARE_ONLY'
-                          ? 'bg-info-visible text-info border-2 border-info-visible'
-                        : project.status === 'IN_REVIEW'
-                          ? 'bg-primary-visible text-primary border-2 border-primary-visible'
-                        : project.status === 'ARCHIVED'
-                          ? 'bg-muted text-muted-foreground border-2 border-muted'
-                          : 'bg-muted text-muted-foreground border border-border'
-                      }`}
-                    >
-                      {{ IN_REVIEW: t('statusInReview'), APPROVED: t('statusApproved'), SHARE_ONLY: t('statusShareOnly'), ARCHIVED: t('statusArchived') }[project.status] || project.status}
-                    </span>
+                    <ProjectStatusBadge status={project.status} />
                   </div>
                 </CardHeader>
                 <CardContent className="p-2 pt-0 sm:p-3 sm:pt-0">
@@ -107,7 +120,7 @@ export default function ProjectsList({ projects, viewMode, emptyMessage }: Proje
                         <span className={metricIconWrapperClassName}>
                           <Calendar className={metricIconClassName} />
                         </span>
-                        <span className="font-medium text-xs">{new Date(project.dueDate).toLocaleDateString(locale, { month: 'short', day: 'numeric' })}</span>
+                        <span className="font-medium text-xs">{dueDateToLocalDay(project.dueDate).toLocaleDateString(locale, { month: 'short', day: 'numeric' })}</span>
                       </div>
                     )}
                   </div>
@@ -152,26 +165,12 @@ export default function ProjectsList({ projects, viewMode, emptyMessage }: Proje
               <span className="flex-1 min-w-0 font-medium truncate">{project.title}</span>
               <span className="w-36 text-xs text-muted-foreground truncate hidden md:block">{displayName}</span>
               <span className="w-28">
-                <span
-                  className={`px-2 py-0.5 rounded-full text-xs font-medium whitespace-nowrap ${
-                    project.status === 'APPROVED'
-                      ? 'bg-success-visible text-success border-2 border-success-visible'
-                    : project.status === 'SHARE_ONLY'
-                      ? 'bg-info-visible text-info border-2 border-info-visible'
-                    : project.status === 'IN_REVIEW'
-                      ? 'bg-primary-visible text-primary border-2 border-primary-visible'
-                    : project.status === 'ARCHIVED'
-                      ? 'bg-muted text-muted-foreground border-2 border-muted'
-                    : 'bg-muted text-muted-foreground border border-border'
-                  }`}
-                >
-                  {{ IN_REVIEW: t('statusInReview'), APPROVED: t('statusApproved'), SHARE_ONLY: t('statusShareOnly'), ARCHIVED: t('statusArchived') }[project.status] || project.status}
-                </span>
+                <ProjectStatusBadge status={project.status} />
               </span>
               <span className="w-16 text-center text-xs text-muted-foreground tabular-nums hidden lg:block">{totalVideos}</span>
               <span className="w-20 text-center text-xs text-muted-foreground tabular-nums hidden lg:block">{project._count.comments}</span>
               <span className={`w-20 text-xs hidden lg:block ${project.dueDate ? getDueDateColor(project.dueDate, project.status) : 'text-muted-foreground'}`}>
-                {project.dueDate ? new Date(project.dueDate).toLocaleDateString(locale, { month: 'short', day: 'numeric' }) : '—'}
+                {project.dueDate ? dueDateToLocalDay(project.dueDate).toLocaleDateString(locale, { month: 'short', day: 'numeric' }) : '—'}
               </span>
               <span className="w-24 text-xs text-muted-foreground hidden xl:block">
                 {formatDate(project.createdAt)}

@@ -101,6 +101,13 @@ async function getOrCreateVapidKeys(): Promise<VapidKeys> {
  * Get the public VAPID key (for browser subscription)
  */
 export async function getVapidPublicKey(): Promise<string> {
+  // The private key is not needed here, so it is neither loaded nor decrypted.
+  const settings = await prisma.settings.findUnique({
+    where: { id: 'default' },
+    select: { vapidPublicKey: true },
+  })
+  if (settings?.vapidPublicKey) return settings.vapidPublicKey
+
   const keys = await getOrCreateVapidKeys()
   return keys.publicKey
 }
@@ -131,15 +138,14 @@ interface PushSubscriptionData {
 }
 
 /**
- * Send a push notification to a single subscription
+ * Send a push notification to a single subscription.
+ * configureWebPush() must have run first.
  */
 async function sendToSubscription(
   subscription: PushSubscriptionData,
   payload: PushNotificationPayload
 ): Promise<{ success: boolean; error?: string }> {
   try {
-    await configureWebPush()
-
     const pushSubscription = {
       endpoint: subscription.endpoint,
       keys: {
@@ -148,21 +154,11 @@ async function sendToSubscription(
       },
     }
 
-    // web-push statusCode: 201 = Created (success), 200 = OK (success)
-    const response = await webpush.sendNotification(pushSubscription, JSON.stringify(payload))
-
-    if (response.statusCode && response.statusCode >= 200 && response.statusCode < 300) {
-      return { success: true }
-    }
-
+    // Resolves only for a 2xx answer from the push service.
+    await webpush.sendNotification(pushSubscription, JSON.stringify(payload))
     return { success: true }
   } catch (error) {
-    // Some push services return 201 which web-push might handle oddly
     if (error instanceof webpush.WebPushError) {
-      if (error.statusCode === 201 || error.statusCode === 200) {
-        return { success: true }
-      }
-
       // 410 Gone or 404 Not Found = subscription expired
       if (error.statusCode === 410 || error.statusCode === 404) {
         await prisma.pushSubscription.delete({
@@ -218,6 +214,8 @@ export async function sendPushNotifications(
       return { sent: 0, failed: 0 }
     }
 
+    await configureWebPush()
+
     let sent = 0
     let failed = 0
 
@@ -259,20 +257,21 @@ export async function sendPushNotifications(
 }
 
 /**
- * Send a test push notification to a specific subscription
+ * Send a test push notification to one of the user's own subscriptions
  */
 export async function sendTestNotification(
-  subscriptionId: string
-): Promise<{ success: boolean; error?: string }> {
+  subscriptionId: string,
+  userId: string
+): Promise<{ success: boolean; error?: string; notFound?: boolean }> {
   const { webPush } = await getPushLocaleText()
 
-  const subscription = await prisma.pushSubscription.findUnique({
-    where: { id: subscriptionId },
+  const subscription = await prisma.pushSubscription.findFirst({
+    where: { id: subscriptionId, userId },
     select: { endpoint: true, p256dh: true, auth: true, deviceName: true },
   })
 
   if (!subscription) {
-    return { success: false, error: webPush.subscriptionNotFound || 'Subscription not found' }
+    return { success: false, notFound: true, error: webPush.subscriptionNotFound || 'Subscription not found' }
   }
 
   const payload: PushNotificationPayload = {
@@ -285,6 +284,7 @@ export async function sendTestNotification(
     data: { type: 'TEST' },
   }
 
+  await configureWebPush()
   return sendToSubscription(subscription, payload)
 }
 

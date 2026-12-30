@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useRouter, usePathname } from 'next/navigation'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
@@ -15,6 +15,7 @@ import ProjectsToolbar from '@/components/projects/ProjectsToolbar'
 import ProjectsFilterChips from '@/components/projects/ProjectsFilterChips'
 import ProjectsSavedViews, { type SavedView } from '@/components/projects/ProjectsSavedViews'
 import { apiFetch, apiPost } from '@/lib/api-client'
+import { copyToClipboard } from '@/lib/clipboard'
 import { logError } from '@/lib/logging'
 import { useTranslations } from 'next-intl'
 import { SharePasswordRequirements } from '@/components/SharePasswordRequirements'
@@ -90,7 +91,9 @@ export default function AdminPage() {
   const [showPassword, setShowPassword] = useState(true)
   const [copied, setCopied] = useState(false)
   const [authMode, setAuthMode] = useState<'PASSWORD' | 'OTP' | 'BOTH'>('PASSWORD')
-  const [smtpConfigured, setSmtpConfigured] = useState(false)
+  // null until the settings request made for the create dialog has answered
+  const [smtpConfigured, setSmtpConfigured] = useState<boolean | null>(null)
+  const smtpCheckStarted = useRef(false)
   const [projectTitle, setProjectTitle] = useState('')
   const [projectDescription, setProjectDescription] = useState('')
   const [companyName, setCompanyName] = useState('')
@@ -120,21 +123,30 @@ export default function AdminPage() {
     localStorage.setItem(FILTERS_STORAGE_KEY, JSON.stringify(serializeFilterState(filters)))
     if (!pathname) return
     const qs = filterStateToParams(filters).toString()
-    router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false })
-  }, [filters, pathname, router])
+    const url = qs ? `${pathname}?${qs}` : pathname
+    // The list is filtered in the browser, so the URL changes without a router navigation
+    if (url !== `${window.location.pathname}${window.location.search}`) {
+      window.history.replaceState(null, '', url)
+    }
+  }, [filters, pathname])
 
   useEffect(() => {
     localStorage.setItem(VIEW_MODE_STORAGE_KEY, viewMode)
   }, [viewMode])
 
   async function checkSmtpConfiguration() {
+    if (smtpCheckStarted.current) return
+    smtpCheckStarted.current = true
     try {
       const res = await apiFetch('/api/settings')
       if (res.ok) {
         const data = await res.json()
         setSmtpConfigured(data.smtpConfigured !== false)
+      } else {
+        smtpCheckStarted.current = false
       }
     } catch (err) {
+      smtpCheckStarted.current = false
       logError('Failed to check SMTP configuration:', err)
     }
   }
@@ -158,7 +170,6 @@ export default function AdminPage() {
 
   useEffect(() => {
     loadProjects()
-    checkSmtpConfiguration()
   }, [])
 
   // Derive options + filtered list
@@ -189,6 +200,8 @@ export default function AdminPage() {
       setSavedViews(prev => [...prev, view.view])
     } catch (err) {
       logError('Failed to save view:', err)
+      const detail = err instanceof Error ? err.message : ''
+      alert(detail ? `${t('failedToSaveView')}: ${detail}` : t('failedToSaveView'))
     }
   }
 
@@ -228,8 +241,8 @@ export default function AdminPage() {
     setCopied(false)
   }
 
-  function handleCopyPassword() {
-    navigator.clipboard.writeText(sharePassword)
+  async function handleCopyPassword() {
+    if (!(await copyToClipboard(sharePassword))) return
     setCopied(true)
     setTimeout(() => setCopied(false), 2000)
   }
@@ -249,7 +262,14 @@ export default function AdminPage() {
     setAuthMode('PASSWORD')
     setFormError('')
     setShowNewProjectModal(true)
+    checkSmtpConfiguration()
   }
+
+  const canUseOTP = smtpConfigured === true && !!recipientEmail
+  // OTP needs a recipient email and SMTP; without them the project is created with a password
+  const effectiveAuthMode = canUseOTP ? authMode : 'PASSWORD'
+  const showOTPRecommendation = canUseOTP && effectiveAuthMode === 'PASSWORD'
+  const needsPassword = effectiveAuthMode === 'PASSWORD' || effectiveAuthMode === 'BOTH'
 
   async function handleCreateProject() {
     if (!projectTitle.trim()) {
@@ -257,8 +277,7 @@ export default function AdminPage() {
       return
     }
 
-    const needsPasswordForMode = passwordProtected && (authMode === 'PASSWORD' || authMode === 'BOTH')
-    if (needsPasswordForMode && !sharePassword.trim()) {
+    if (passwordProtected && needsPassword && !sharePassword.trim()) {
       setFormError(t('passwordRequired'))
       return
     }
@@ -269,7 +288,7 @@ export default function AdminPage() {
     try {
       const data: Record<string, unknown> = {
         title: projectTitle,
-        authMode: passwordProtected ? authMode : 'NONE',
+        authMode: passwordProtected ? effectiveAuthMode : 'NONE',
         isShareOnly: isShareOnly,
       }
 
@@ -279,7 +298,7 @@ export default function AdminPage() {
       if (recipientName) data.recipientName = recipientName
       if (recipientEmail) data.recipientEmail = recipientEmail
 
-      if ((authMode === 'PASSWORD' || authMode === 'BOTH') && passwordProtected && sharePassword) {
+      if (needsPassword && passwordProtected && sharePassword) {
         data.sharePassword = sharePassword
       }
 
@@ -297,9 +316,6 @@ export default function AdminPage() {
     }
   }
 
-  const canUseOTP = smtpConfigured && recipientEmail
-  const showOTPRecommendation = recipientEmail && smtpConfigured && authMode === 'PASSWORD'
-  const needsPassword = authMode === 'PASSWORD' || authMode === 'BOTH'
 
   function renderNewProjectModal() {
     return (
@@ -383,7 +399,7 @@ export default function AdminPage() {
                 <div className="space-y-3 pt-2 border-t">
                   <div className="space-y-2">
                     <Label>{t('authMethod')}</Label>
-                    <Select value={authMode} onValueChange={(v) => setAuthMode(v as 'PASSWORD' | 'OTP' | 'BOTH')}>
+                    <Select value={effectiveAuthMode} onValueChange={(v) => setAuthMode(v as 'PASSWORD' | 'OTP' | 'BOTH')}>
                       <SelectTrigger>
                         <SelectValue />
                       </SelectTrigger>
@@ -398,9 +414,9 @@ export default function AdminPage() {
                       </SelectContent>
                     </Select>
                     <p className="text-xs text-muted-foreground">
-                      {authMode === 'PASSWORD' && t('passwordDescription')}
-                      {authMode === 'OTP' && t('otpDescription')}
-                      {authMode === 'BOTH' && t('bothDescription')}
+                      {effectiveAuthMode === 'PASSWORD' && t('passwordDescription')}
+                      {effectiveAuthMode === 'OTP' && t('otpDescription')}
+                      {effectiveAuthMode === 'BOTH' && t('bothDescription')}
                     </p>
 
                     {showOTPRecommendation && (
@@ -435,7 +451,7 @@ export default function AdminPage() {
                       </div>
                     )}
 
-                    {!smtpConfigured && (
+                    {smtpConfigured === false && (
                       <div className="flex items-start gap-2 p-2 bg-warning-visible border border-warning-visible rounded-md">
                         <AlertCircle className="w-4 h-4 text-warning mt-0.5 flex-shrink-0" />
                         <p className="text-xs text-warning">

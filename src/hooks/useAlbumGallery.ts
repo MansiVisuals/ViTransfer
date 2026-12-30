@@ -4,6 +4,7 @@ import { useState, useEffect, useCallback, useRef, type RefObject } from 'react'
 import type { GalleryPhoto } from '@/components/PhotoGrid'
 import { apiFetch } from '@/lib/api-client'
 import { logError } from '@/lib/logging'
+import { triggerDownload } from '@/lib/trigger-download'
 
 /** Matches the server page size — one request per grid page. */
 const PHOTO_PAGE_SIZE = 200
@@ -29,18 +30,6 @@ interface UseAlbumGalleryOptions {
   scrollRootRef?: RefObject<HTMLElement | null>
 }
 
-/** Hands a URL to the browser as a download without navigating away. */
-function triggerDownload(url: string) {
-  const a = document.createElement('a')
-  a.href = url
-  a.download = ''
-  a.rel = 'noopener'
-  a.style.display = 'none'
-  document.body.appendChild(a)
-  a.click()
-  document.body.removeChild(a)
-}
-
 /**
  * Client-facing album data: album list, the paged photo grid of the open
  * album, photo URLs and zip downloads. Shared by the share page photo section
@@ -55,7 +44,11 @@ export function useAlbumGallery({ projectId, shareToken, onAlbumCount, scrollRoo
   const [contentToken, setContentToken] = useState<string | null>(null)
   const [photosLoading, setPhotosLoading] = useState(false)
   const [totalPhotos, setTotalPhotos] = useState(0)
+  // A page request that failed; the grid offers a retry instead of its loading sentinel
+  const [photosError, setPhotosError] = useState(false)
   const [downloading, setDownloading] = useState(false)
+  // null when the last zip request went through; otherwise the server's message, or '' when it gave none
+  const [downloadError, setDownloadError] = useState<string | null>(null)
   // A selection belongs to the open album, so it clears when the album changes
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const loadingPageRef = useRef(false)
@@ -101,11 +94,15 @@ export function useAlbumGallery({ projectId, shareToken, onAlbumCount, scrollRoo
     loadingPageRef.current = true
     const generation = generationRef.current
     if (offset === 0) setPhotosLoading(true)
+    setPhotosError(false)
     try {
       const res = await doFetch(
         `/api/projects/${projectId}/photo-albums/${albumId}/photos?offset=${offset}&limit=${PHOTO_PAGE_SIZE}`
       )
-      if (!res.ok) return
+      if (!res.ok) {
+        if (generation === generationRef.current) setPhotosError(true)
+        return
+      }
       const data = await res.json()
       // Drop a page that landed after the viewer moved to another album
       if (generation !== generationRef.current) return
@@ -114,6 +111,7 @@ export function useAlbumGallery({ projectId, shareToken, onAlbumCount, scrollRoo
       setPhotos(prev => (offset === 0 ? data.photos || [] : [...prev, ...(data.photos || [])]))
     } catch (error) {
       logError('Error fetching photos:', error)
+      if (generation === generationRef.current) setPhotosError(true)
     } finally {
       if (generation === generationRef.current) {
         loadingPageRef.current = false
@@ -131,6 +129,7 @@ export function useAlbumGallery({ projectId, shareToken, onAlbumCount, scrollRoo
     loadingPageRef.current = false
     setPhotos([])
     setTotalPhotos(0)
+    setPhotosError(false)
     if (selectedAlbum) {
       fetchPhotoPage(selectedAlbum.id, 0)
     } else {
@@ -144,7 +143,7 @@ export function useAlbumGallery({ projectId, shareToken, onAlbumCount, scrollRoo
   // skipped while another was in flight is picked straight back up.
   useEffect(() => {
     const node = sentinelRef.current
-    if (!node || !selectedAlbum || photos.length >= totalPhotos) return
+    if (!node || !selectedAlbum || photosError || photos.length >= totalPhotos) return
     const observer = new IntersectionObserver(
       entries => {
         if (entries[0]?.isIntersecting) fetchPhotoPage(selectedAlbum.id, photos.length)
@@ -155,9 +154,8 @@ export function useAlbumGallery({ projectId, shareToken, onAlbumCount, scrollRoo
     )
     observer.observe(node)
     return () => observer.disconnect()
-  }, [selectedAlbum, photos.length, totalPhotos, fetchPhotoPage, scrollRootRef])
+  }, [selectedAlbum, photos.length, totalPhotos, photosError, fetchPhotoPage, scrollRootRef])
 
-  /** Fetch the next page ahead of time (the lightbox pages past the loaded grid) */
   const toggleSelect = useCallback((photoId: string) => {
     setSelectedIds(prev => {
       const next = new Set(prev)
@@ -173,9 +171,15 @@ export function useAlbumGallery({ projectId, shareToken, onAlbumCount, scrollRoo
     clearSelection()
   }, [selectedAlbum, clearSelection])
 
+  /** Fetch the next page ahead of time (the lightbox pages past the loaded grid) */
   const loadMore = useCallback(() => {
     if (selectedAlbum && photos.length < totalPhotos) fetchPhotoPage(selectedAlbum.id, photos.length)
   }, [selectedAlbum, photos.length, totalPhotos, fetchPhotoPage])
+
+  /** Request the page that failed again */
+  const retryPhotos = useCallback(() => {
+    if (selectedAlbum) fetchPhotoPage(selectedAlbum.id, photos.length)
+  }, [selectedAlbum, photos.length, fetchPhotoPage])
 
   const buildPhotoUrl = useCallback((photoId: string, variant: 'thumb' | 'full') => {
     return `/api/content/photo/${contentToken}?photoId=${photoId}&variant=${variant}`
@@ -187,6 +191,7 @@ export function useAlbumGallery({ projectId, shareToken, onAlbumCount, scrollRoo
 
   const downloadZip = useCallback(async (scope: PhotoZipScope) => {
     setDownloading(true)
+    setDownloadError(null)
     try {
       const body =
         scope === 'selection' && selectedAlbum
@@ -200,11 +205,16 @@ export function useAlbumGallery({ projectId, shareToken, onAlbumCount, scrollRoo
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       })
-      if (!res.ok) return
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}))
+        setDownloadError(typeof data.error === 'string' ? data.error : '')
+        return
+      }
       const { url } = await res.json()
       triggerDownload(url)
     } catch (error) {
       logError('Error downloading photos:', error)
+      setDownloadError('')
     } finally {
       setDownloading(false)
     }
@@ -218,12 +228,15 @@ export function useAlbumGallery({ projectId, shareToken, onAlbumCount, scrollRoo
     photos,
     totalPhotos,
     photosLoading,
+    photosError,
+    retryPhotos,
     sentinelRef,
     loadMore,
     buildPhotoUrl,
     downloadPhoto,
     downloadZip,
     downloading,
+    downloadError,
     selectedIds,
     toggleSelect,
     clearSelection,

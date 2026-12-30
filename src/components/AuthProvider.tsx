@@ -2,8 +2,8 @@
 
 import { createContext, useContext, useEffect, useState, ReactNode, useCallback } from 'react'
 import { useRouter, usePathname } from 'next/navigation'
-import { apiFetch } from '@/lib/api-client'
-import { clearTokens, getAccessToken, getRefreshToken, setTokens } from '@/lib/token-store'
+import { apiFetch, attemptRefresh, requestLogout } from '@/lib/api-client'
+import { clearTokens, getAccessToken, getRefreshToken } from '@/lib/token-store'
 
 interface User {
   id: string
@@ -61,46 +61,13 @@ export function AuthProvider({ children, requireAuth = false }: AuthProviderProp
     }
   }, [])
 
-  const refreshWithToken = useCallback(async (refreshToken: string) => {
-    try {
-      const response = await fetch('/api/auth/refresh', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${refreshToken}`,
-        },
-      })
-      if (!response.ok) {
-        clearTokens()
-        return false
-      }
-
-      const data = await response.json()
-      if (data?.tokens?.accessToken && data?.tokens?.refreshToken) {
-        setTokens({
-          accessToken: data.tokens.accessToken,
-          refreshToken: data.tokens.refreshToken,
-        })
-        return true
-      }
-      clearTokens()
-      return false
-    } catch (error) {
-      clearTokens()
-      return false
-    }
-  }, [])
-
   const bootstrap = useCallback(async () => {
-    setLoading(true)
-    const refreshToken = getRefreshToken()
-    const hasAccess = getAccessToken()
-
-    if (!hasAccess && refreshToken) {
-      await refreshWithToken(refreshToken)
+    if (!getAccessToken() && getRefreshToken()) {
+      await attemptRefresh()
     }
 
     await checkAuth()
-  }, [checkAuth, refreshWithToken])
+  }, [checkAuth])
 
   useEffect(() => {
     bootstrap()
@@ -113,22 +80,8 @@ export function AuthProvider({ children, requireAuth = false }: AuthProviderProp
   }, [requireAuth, loading, user, pathname, router])
 
   async function logout() {
-    try {
-      const refreshToken = getRefreshToken()
-      const accessToken = getAccessToken()
-
-      await fetch('/api/auth/logout', { 
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
-          ...(refreshToken ? { 'X-Refresh-Token': `Bearer ${refreshToken}` } : {}),
-        },
-        body: JSON.stringify({ refreshToken }),
-      })
-    } catch (error) {
-      // Continue with local logout even if API call fails
-    }
+    // Local logout continues even if the server could not confirm the revocation.
+    await requestLogout()
 
     setUser(null)
 

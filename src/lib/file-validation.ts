@@ -19,8 +19,8 @@ export const FILE_LIMITS = {
 export const ALLOWED_ASSET_TYPES = {
   image: {
     // SVG intentionally excluded - can contain embedded JavaScript/XSS payloads
-    extensions: ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.tiff'],
-    mimeTypes: ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/bmp', 'image/tiff']
+    extensions: ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.tif', '.tiff', '.psd', '.ai', '.eps'],
+    mimeTypes: ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/bmp', 'image/tiff', 'image/vnd.adobe.photoshop', 'application/eps', 'application/postscript', 'image/x-eps']
   },
   thumbnail: {
     extensions: ['.jpg', '.jpeg', '.png'],
@@ -28,23 +28,23 @@ export const ALLOWED_ASSET_TYPES = {
   },
   audio: {
     extensions: ['.mp3', '.wav', '.aac', '.flac', '.ogg', '.m4a', '.wma'],
-    mimeTypes: ['audio/mpeg', 'audio/wav', 'audio/x-wav', 'audio/aac', 'audio/flac', 'audio/ogg', 'audio/mp4', 'audio/x-ms-wma']
+    mimeTypes: ['audio/mpeg', 'audio/wav', 'audio/x-wav', 'audio/aac', 'audio/flac', 'audio/ogg', 'audio/mp4', 'audio/x-m4a', 'audio/x-ms-wma', 'audio/x-ms-asf']
   },
   video: {
     extensions: ['.mp4', '.mov', '.avi', '.mkv', '.mxf', '.prores'],
-    mimeTypes: ['video/mp4', 'video/quicktime', 'video/x-msvideo', 'video/x-matroska', 'video/webm', 'application/octet-stream']
+    mimeTypes: ['video/mp4', 'video/x-m4v', 'video/quicktime', 'video/x-msvideo', 'video/vnd.avi', 'video/x-matroska', 'video/matroska', 'video/webm', 'application/mxf', 'application/octet-stream']
   },
   subtitle: {
     extensions: ['.srt', '.vtt', '.ass', '.ssa', '.sub'],
     mimeTypes: ['text/plain', 'text/vtt', 'application/x-subrip', 'application/octet-stream']
   },
   project: {
-    extensions: ['.prproj', '.aep', '.fcp', '.drp', '.drt', '.dra', '.zip', '.rar', '.7z'],
-    mimeTypes: ['application/octet-stream', 'application/zip', 'application/x-rar-compressed', 'application/x-7z-compressed']
+    extensions: ['.prproj', '.aep', '.fcp', '.fcpxml', '.fcpbundle', '.drp', '.drt', '.dra', '.zip', '.rar', '.7z'],
+    mimeTypes: ['application/octet-stream', 'application/zip', 'application/x-rar-compressed', 'application/x-7z-compressed', 'application/xml', 'text/xml']
   },
   document: {
-    extensions: ['.pdf', '.doc', '.docx', '.txt', '.rtf'],
-    mimeTypes: ['application/pdf', 'application/msword', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'text/plain', 'application/rtf']
+    extensions: ['.pdf', '.doc', '.docx', '.txt', '.md', '.rtf'],
+    mimeTypes: ['application/pdf', 'application/msword', 'application/x-cfb', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'text/plain', 'text/markdown', 'application/rtf']
   },
   other: {
     extensions: ['.zip', '.rar', '.7z', '.tar', '.gz'],
@@ -159,8 +159,7 @@ export function isSuspiciousFilename(filename: string): boolean {
  */
 export function validateUploadedFile(
   filename: string,
-  mimeType: string,
-  _size: number
+  mimeType: string
 ): { valid: boolean; error?: string; sanitizedFilename?: string } {
   // Sanitize filename first
   const sanitizedFilename = sanitizeFilename(filename)
@@ -198,7 +197,8 @@ export function validateUploadedFile(
 export function validateAssetFile(
   filename: string,
   mimeType: string,
-  category?: string
+  category?: string,
+  options: { acceptListedMimeType?: boolean } = {}
 ): { valid: boolean; error?: string; sanitizedFilename?: string; detectedCategory?: string } {
   // Sanitize filename first
   const sanitizedFilename = sanitizeFilename(filename)
@@ -212,7 +212,7 @@ export function validateAssetFile(
 
   const ext = sanitizedFilename.toLowerCase().slice(sanitizedFilename.lastIndexOf('.'))
 
-  if (category && category in ALLOWED_ASSET_TYPES) {
+  if (typeof category === 'string' && Object.prototype.hasOwnProperty.call(ALLOWED_ASSET_TYPES, category)) {
     const categoryConfig = ALLOWED_ASSET_TYPES[category as keyof typeof ALLOWED_ASSET_TYPES]
 
     if (!categoryConfig.extensions.includes(ext)) {
@@ -222,17 +222,12 @@ export function validateAssetFile(
       }
     }
 
-    // Check MIME type - accept if it matches OR if it's a generic binary type
-    // SECURITY: We allow generic MIME types here because:
-    // 1. Browser MIME detection can be unreliable
-    // 2. Worker performs strict magic byte validation (defense-in-depth)
-    // 3. Suspicious extensions are still blocked above
+    // The generic binary type is accepted: browsers report it for many formats,
+    // and the extension has already matched the category.
     const normalizedMime = mimeType.toLowerCase()
     if (!categoryConfig.mimeTypes.includes(normalizedMime) &&
         normalizedMime !== 'application/octet-stream') {
-      // Log the actual MIME type for debugging
-      logMessage(`[FILE-VALIDATION] Extension ${ext} matched ${category}, but MIME type ${mimeType} did not match. Worker will validate via magic bytes.`)
-      logMessage(`[FILE-VALIDATION] Allowed MIME types: ${categoryConfig.mimeTypes.join(', ')}`)
+      logMessage(`[FILE-VALIDATION] Rejected ${ext} for ${category}: MIME type ${mimeType} is not allowed. Allowed: ${categoryConfig.mimeTypes.join(', ')}`)
       return {
         valid: false,
         error: `Invalid MIME type for ${category}. Received: ${mimeType}. Allowed: ${categoryConfig.mimeTypes.join(', ')}`
@@ -246,9 +241,6 @@ export function validateAssetFile(
     }
   }
 
-  // SECURITY: Extension-based detection is acceptable here because:
-  // 1. Worker performs strict magic byte validation (defense-in-depth)
-  // 2. Suspicious extensions (.exe, .sh, etc.) are blocked above
   for (const [cat, config] of Object.entries(ALLOWED_ASSET_TYPES)) {
     if (config.extensions.includes(ext)) {
       return {
@@ -259,13 +251,18 @@ export function validateAssetFile(
     }
   }
 
-  // If extension didn't match, try MIME type
-  for (const [cat, config] of Object.entries(ALLOWED_ASSET_TYPES)) {
-    if (config.mimeTypes.includes(mimeType.toLowerCase())) {
-      return {
-        valid: true,
-        sanitizedFilename,
-        detectedCategory: cat
+  // Admin uploads can be registered under a display name that has no file
+  // extension (the Resolve plugin sends clip names), so there a listed MIME type
+  // counts as well. Client uploads never get this: the declared type is their input.
+  if (options.acceptListedMimeType) {
+    const normalizedMime = mimeType.toLowerCase()
+    for (const [cat, config] of Object.entries(ALLOWED_ASSET_TYPES)) {
+      if (config.mimeTypes.includes(normalizedMime)) {
+        return {
+          valid: true,
+          sanitizedFilename,
+          detectedCategory: cat
+        }
       }
     }
   }
@@ -274,6 +271,27 @@ export function validateAssetFile(
     valid: false,
     error: `Unsupported file type: ${ext}. Please upload images, audio, documents, or project files.`
   }
+}
+
+function extensionOf(name: string): string {
+  const baseName = name.slice(name.lastIndexOf('/') + 1)
+  const dotIndex = baseName.lastIndexOf('.')
+  return dotIndex === -1 ? '' : baseName.slice(dotIndex).toLowerCase()
+}
+
+/**
+ * Extension check for a finished upload. The name the file is stored under
+ * decides. `declaredName` is only for records that can be stored without a
+ * listed extension (admin asset uploads): those are judged by the name sent
+ * with the upload.
+ */
+export function isAllowedUploadExtension(
+  storagePath: string,
+  allowedExtensions: readonly string[],
+  declaredName?: unknown
+): boolean {
+  if (allowedExtensions.includes(extensionOf(storagePath))) return true
+  return typeof declaredName === 'string' && allowedExtensions.includes(extensionOf(declaredName))
 }
 
 // Camera raw formats. Neither browsers nor sharp can read these, so the worker
@@ -290,7 +308,7 @@ const RAW_PHOTO_MIME_BY_EXTENSION: Record<string, string> = {
   '.raf': 'image/x-fujifilm-raf',
 }
 
-export const RAW_PHOTO_TYPES = {
+const RAW_PHOTO_TYPES = {
   extensions: Object.keys(RAW_PHOTO_MIME_BY_EXTENSION),
   mimeTypes: Object.values(RAW_PHOTO_MIME_BY_EXTENSION),
 }

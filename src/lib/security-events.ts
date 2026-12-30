@@ -45,6 +45,15 @@ type SecurityEventType =
   | 'UNAUTHORIZED_OTP_REQUEST'
   | 'GUEST_ACCESS'
 
+  // Client Portal Events
+  | 'PORTAL_LINK_SENT'
+  | 'PORTAL_LINK_VERIFIED'
+  | 'PORTAL_LINK_DEVICE_MISMATCH'
+  | 'PORTAL_LINK_RATE_LIMIT_HIT'
+  | 'UNAUTHORIZED_PORTAL_REQUEST'
+  | 'PORTAL_CLAIM_SUCCESS'
+  | 'PORTAL_CLAIM_DENIED'
+
   // Video Access Events
   | 'HOTLINK_DETECTED'
   | 'HOTLINK_BLOCKED'
@@ -282,6 +291,50 @@ const SECURITY_EVENT_METADATA: Record<SecurityEventType, SecurityEventMetadata> 
     severity: 'INFO',
   },
 
+  // Client Portal Events
+  PORTAL_LINK_SENT: {
+    label: 'Client Portal Sign-In Link Sent',
+    description: 'Sign-in link for the client portal sent to a recipient email.',
+    category: 'Share Auth',
+    severity: 'INFO',
+  },
+  PORTAL_LINK_VERIFIED: {
+    label: 'Client Portal Sign-In Success',
+    description: 'Client portal session created after a valid sign-in link was opened.',
+    category: 'Share Auth',
+    severity: 'INFO',
+  },
+  PORTAL_LINK_DEVICE_MISMATCH: {
+    label: 'Client Portal Link Device Mismatch',
+    description: 'Client portal sign-in link opened from a different network or browser than the one that requested it - link refused.',
+    category: 'Share Auth',
+    severity: 'WARNING',
+  },
+  PORTAL_LINK_RATE_LIMIT_HIT: {
+    label: 'Client Portal Sign-In Rate Limited',
+    description: 'Too many client portal sign-in link requests or verifications - temporarily blocked.',
+    category: 'Share Auth',
+    severity: 'WARNING',
+  },
+  UNAUTHORIZED_PORTAL_REQUEST: {
+    label: 'Unauthorized Client Portal Request',
+    description: 'Client portal sign-in link requested for an email that is not a recipient of any project.',
+    category: 'Share Auth',
+    severity: 'WARNING',
+  },
+  PORTAL_CLAIM_SUCCESS: {
+    label: 'Client Portal Project Access Granted',
+    description: 'Share page access granted to a signed-in client portal user who is a recipient of the project.',
+    category: 'Share Auth',
+    severity: 'INFO',
+  },
+  PORTAL_CLAIM_DENIED: {
+    label: 'Client Portal Project Access Denied',
+    description: 'Signed-in client portal user requested a project that is unavailable or that they are not a recipient of.',
+    category: 'Share Auth',
+    severity: 'WARNING',
+  },
+
   // Video Access Events
   HOTLINK_DETECTED: {
     label: 'Hotlink Detected',
@@ -348,27 +401,10 @@ export function getSecurityEventCategory(type: string): string {
 }
 
 /**
- * Format IP address for display (mask last octet for privacy)
+ * Format IP address for display
  */
-export function formatIpAddress(ip: string | undefined, maskForPrivacy = false): string {
-  if (!ip) return 'Unknown'
-
-  if (!maskForPrivacy) return ip
-
-  // Mask last octet for privacy: 192.168.1.100 -> 192.168.1.xxx
-  const parts = ip.split('.')
-  if (parts.length === 4) {
-    return `${parts[0]}.${parts[1]}.${parts[2]}.xxx`
-  }
-
-  // IPv6 - mask last segment
-  if (ip.includes(':')) {
-    const parts = ip.split(':')
-    parts[parts.length - 1] = 'xxxx'
-    return parts.join(':')
-  }
-
-  return ip
+export function formatIpAddress(ip: string | undefined): string {
+  return ip || 'Unknown'
 }
 
 /**

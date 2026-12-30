@@ -7,6 +7,7 @@ import { rateLimit } from '@/lib/rate-limit'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { z } from 'zod'
 import { logError } from '@/lib/logging'
+import { safeParseBodyTolerant } from '@/lib/validation'
 
 export const runtime = 'nodejs'
 
@@ -41,18 +42,39 @@ export async function POST(
 
   try {
     const { id: projectId } = await params
-    const body = await request.json().catch(() => ({}))
+    const parsedBody = await safeParseBodyTolerant(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data
     const parsed = reprocessSchema.safeParse(body)
     if (!parsed.success) {
       return NextResponse.json({ error: parsed.error.issues[0].message }, { status: 400 })
     }
     const { videoIds } = parsed.data
 
-    // Get project with videos
+    // Only READY or ERROR videos, narrowed to videoIds when given
     const project = await prisma.project.findUnique({
       where: { id: projectId },
-      include: {
-        videos: true,
+      select: {
+        id: true,
+        videos: {
+          where: {
+            status: { in: ['READY', 'ERROR'] },
+            ...(videoIds && videoIds.length > 0 ? { id: { in: videoIds } } : {}),
+          },
+          select: {
+            id: true,
+            name: true,
+            versionLabel: true,
+            originalStoragePath: true,
+            thumbnailPath: true,
+            preview2160Path: true,
+            preview1080Path: true,
+            preview720Path: true,
+            cleanPreview2160Path: true,
+            cleanPreview1080Path: true,
+            cleanPreview720Path: true,
+          },
+        },
       },
     })
 
@@ -60,15 +82,7 @@ export async function POST(
       return NextResponse.json({ error: projectMessages.projectNotFoundApi || 'Project not found' }, { status: 404 })
     }
 
-    // Filter videos: only READY or ERROR status
-    let videosToReprocess = project.videos.filter(
-      video => video.status === 'READY' || video.status === 'ERROR'
-    )
-
-    // If videoIds array provided, filter to only those specific videos
-    if (videoIds && Array.isArray(videoIds) && videoIds.length > 0) {
-      videosToReprocess = videosToReprocess.filter(video => videoIds.includes(video.id))
-    }
+    const videosToReprocess = project.videos
 
     if (videosToReprocess.length === 0) {
       return NextResponse.json({
@@ -76,27 +90,36 @@ export async function POST(
       }, { status: 400 })
     }
 
+    // Thumbnails that are one of the video's own assets
+    const thumbnailPaths = videosToReprocess
+      .map(video => video.thumbnailPath)
+      .filter((thumbnailPath): thumbnailPath is string => Boolean(thumbnailPath))
+    const thumbnailAssets = thumbnailPaths.length > 0
+      ? await prisma.videoAsset.findMany({
+          where: {
+            videoId: { in: videosToReprocess.map(video => video.id) },
+            storagePath: { in: thumbnailPaths },
+          },
+          select: { videoId: true, storagePath: true },
+        })
+      : []
+    const assetThumbnails = new Set(thumbnailAssets.map(asset => `${asset.videoId}:${asset.storagePath}`))
+
     const videoQueue = getVideoQueue()
     const reprocessed = []
 
     for (const video of videosToReprocess) {
       // Preserve user-uploaded thumbnails (asset-based) so reprocessing doesn't delete them
       const hasCustomThumbnail = video.thumbnailPath
-        ? !!(await prisma.videoAsset.findFirst({
-            where: {
-              videoId: video.id,
-              storagePath: video.thumbnailPath,
-            },
-            select: { id: true },
-          })) || video.thumbnailPath.includes('/videos/assets/')
+        ? assetThumbnails.has(`${video.id}:${video.thumbnailPath}`) || video.thumbnailPath.includes('/videos/assets/')
         : false
 
       // Delete old preview files (keep original safe)
       const filesToDelete = [
-        (video as any).preview2160Path,
+        video.preview2160Path,
         video.preview720Path,
         video.preview1080Path,
-        (video as any).cleanPreview2160Path,
+        video.cleanPreview2160Path,
         video.cleanPreview720Path,
         video.cleanPreview1080Path,
         // Only delete system-generated thumbnails; keep custom assets intact

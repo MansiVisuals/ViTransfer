@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useRef } from 'react'
+import { useState, useRef, useEffect } from 'react'
 import { useTranslations } from 'next-intl'
 import { Button } from './ui/button'
 import { Label } from './ui/label'
@@ -14,22 +14,27 @@ interface VideoAssetUploadQueueProps {
   videoId: string
   onUploadComplete?: () => void
   maxConcurrent?: number
+  /** Reports whether the queue has uploads queued, running or paused */
+  onActiveChange?: (active: boolean) => void
 }
 
 export function VideoAssetUploadQueue({
   videoId,
   onUploadComplete,
-  maxConcurrent = 3
+  maxConcurrent = 3,
+  onActiveChange
 }: VideoAssetUploadQueueProps) {
   const t = useTranslations('videos')
   const fileInputRef = useRef<HTMLInputElement>(null)
   const [selectedFiles, setSelectedFiles] = useState<File[]>([])
   const [error, setError] = useState<string | null>(null)
   const [isDragging, setIsDragging] = useState(false)
+  const onActiveChangeRef = useRef(onActiveChange)
 
   const {
     queue,
     stats,
+    hasActiveUploads,
     addToQueue,
     pauseUpload,
     resumeUpload,
@@ -42,6 +47,16 @@ export function VideoAssetUploadQueue({
     maxConcurrent,
     onUploadComplete,
   })
+
+  useEffect(() => {
+    onActiveChangeRef.current = onActiveChange
+  }, [onActiveChange])
+
+  useEffect(() => {
+    if (!hasActiveUploads) return
+    onActiveChangeRef.current?.(true)
+    return () => onActiveChangeRef.current?.(false)
+  }, [hasActiveUploads])
 
   const handleFileSelect = (files: FileList | File[] | null) => {
     if (!files || files.length === 0) {
@@ -68,14 +83,12 @@ export function VideoAssetUploadQueue({
   const handleAddToQueue = () => {
     if (selectedFiles.length === 0) return
 
-    let hasErrors = false
     const errors: string[] = []
 
     // Validate and add all files to queue with auto-detected category per file
     selectedFiles.forEach(file => {
       const validation = validateAssetFile(file)
       if (!validation.valid) {
-        hasErrors = true
         errors.push(`${file.name}: ${validation.error}`)
       } else {
         // Auto-detect category for each file individually
@@ -84,14 +97,9 @@ export function VideoAssetUploadQueue({
       }
     })
 
-    if (hasErrors) {
-      setError(errors.join('\n'))
-      return
-    }
-
-    // Reset form
+    // The valid files are queued, so the selection is cleared even when some were rejected
     setSelectedFiles([])
-    setError(null)
+    setError(errors.length > 0 ? errors.join('\n') : null)
 
     // Reset file input
     if (fileInputRef.current) {

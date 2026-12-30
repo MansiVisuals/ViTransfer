@@ -36,13 +36,17 @@ export async function runPreviewThumbnailBackfill() {
       select: { id: true, storagePath: true, projectId: true },
     })
 
-    const uploadQueue = getProjectUploadQueue()
-    for (const upload of uploads) {
-      await uploadQueue.add('process-upload', {
-        uploadId: upload.id,
-        storagePath: upload.storagePath,
-        projectId: upload.projectId,
-      })
+    if (uploads.length > 0) {
+      await getProjectUploadQueue().addBulk(
+        uploads.map((upload) => ({
+          name: 'process-upload',
+          data: {
+            uploadId: upload.id,
+            storagePath: upload.storagePath,
+            projectId: upload.projectId,
+          },
+        }))
+      )
     }
 
     const photos = await prisma.photo.findMany({
@@ -54,12 +58,16 @@ export async function runPreviewThumbnailBackfill() {
       select: { id: true, storagePath: true },
     })
 
-    const photoQueue = getPhotoQueue()
-    for (const photo of photos) {
-      await photoQueue.add('process-photo', {
-        photoId: photo.id,
-        storagePath: photo.storagePath,
-      })
+    if (photos.length > 0) {
+      await getPhotoQueue().addBulk(
+        photos.map((photo) => ({
+          name: 'process-photo',
+          data: {
+            photoId: photo.id,
+            storagePath: photo.storagePath,
+          },
+        }))
+      )
     }
 
     if (uploads.length > 0 || photos.length > 0) {

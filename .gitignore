@@ -67,3 +67,7 @@ about.html
 
 # Screenshot tooling
 docs/screenshots/capture.mjs
+
+# Quadlet setup output
+quadlet/.secrets
+quadlet/*.bak

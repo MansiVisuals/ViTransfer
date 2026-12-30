@@ -35,38 +35,43 @@ export async function getProjectRecipients(projectId: string): Promise<Recipient
  * Get the primary recipient for a project
  */
 export async function getPrimaryRecipient(projectId: string): Promise<Recipient | null> {
-  // Try to fetch primary recipient first (most common case)
-  const primary = await prisma.projectRecipient.findFirst({
-    where: { projectId, isPrimary: true }
-  })
-
-  if (primary) {
-    return {
-      id: primary.id,
-      email: primary.email,
-      name: primary.name,
-      isPrimary: primary.isPrimary,
-      receiveNotifications: primary.receiveNotifications
-    }
-  }
-
-  // Fallback: if no primary, get first recipient by creation date
-  const fallback = await prisma.projectRecipient.findFirst({
+  // The primary recipient, or the first by creation date if none is marked primary
+  const recipient = await prisma.projectRecipient.findFirst({
     where: { projectId },
-    orderBy: { createdAt: 'asc' }
+    orderBy: [{ isPrimary: 'desc' }, { createdAt: 'asc' }]
   })
 
-  if (!fallback) {
+  if (!recipient) {
     return null
   }
 
   return {
-    id: fallback.id,
-    email: fallback.email,
-    name: fallback.name,
-    isPrimary: fallback.isPrimary,
-    receiveNotifications: fallback.receiveNotifications
+    id: recipient.id,
+    email: recipient.email,
+    name: recipient.name,
+    isPrimary: recipient.isPrimary,
+    receiveNotifications: recipient.receiveNotifications
   }
+}
+
+/**
+ * The recipient a share token was issued to, if it still belongs to the project.
+ * A verified identity that outranks any name or email in a request body.
+ */
+export async function getVerifiedRecipient(
+  projectId: string,
+  recipientId: string | null | undefined
+): Promise<{ name: string | null; email: string | null } | null> {
+  if (!recipientId) return null
+
+  const recipient = await prisma.projectRecipient.findUnique({
+    where: { id: recipientId },
+    select: { name: true, email: true, projectId: true },
+  })
+
+  if (!recipient || recipient.projectId !== projectId) return null
+
+  return { name: recipient.name?.trim() || null, email: recipient.email }
 }
 
 /**

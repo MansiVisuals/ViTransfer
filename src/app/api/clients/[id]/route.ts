@@ -148,9 +148,7 @@ export async function DELETE(request: NextRequest, { params }: RouteParams) {
     // Check if company exists
     const company = await prisma.clientCompany.findUnique({
       where: { id },
-      include: {
-        _count: { select: { projects: true } }
-      }
+      select: { id: true }
     })
 
     if (!company) {

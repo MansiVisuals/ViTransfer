@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db'
 import { requireApiAdmin } from '@/lib/auth'
 import { rateLimit } from '@/lib/rate-limit'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
+import { logError } from '@/lib/logging'
 export const runtime = 'nodejs'
 
 export const dynamic = 'force-dynamic'
@@ -30,50 +31,60 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    const projects = await prisma.project.findMany({
-      include: {
-        videos: {
-          where: { status: 'READY' },
-        },
-        recipients: {
-          where: { isPrimary: true },
-          take: 1,
-        },
-        sharePageAccesses: {
-          select: {
-            accessMethod: true,
-            ipAddress: true,
+    // Counted in the database: a project can hold many thousands of access and download rows
+    const [projects, accessCounts, visitorGroups] = await Promise.all([
+      prisma.project.findMany({
+        select: {
+          id: true,
+          title: true,
+          companyName: true,
+          status: true,
+          updatedAt: true,
+          recipients: {
+            where: { isPrimary: true },
+            take: 1,
+            select: { name: true, email: true },
+          },
+          _count: {
+            select: {
+              videos: { where: { status: 'READY' } },
+              sharePageAccesses: true,
+              analytics: { where: { eventType: 'DOWNLOAD_COMPLETE' } },
+            },
           },
         },
-        analytics: {
-          where: { eventType: 'DOWNLOAD_COMPLETE' },
-          select: {
-            eventType: true,
-          },
+        orderBy: {
+          updatedAt: 'desc',
         },
-      },
-      orderBy: {
-        updatedAt: 'desc',
-      },
-    })
+      }),
+      prisma.sharePageAccess.groupBy({
+        by: ['projectId', 'accessMethod'],
+        _count: { _all: true },
+      }),
+      // One group per distinct address per project
+      // (sessionId changes on every re-authentication, so IP is the stable identifier)
+      prisma.sharePageAccess.groupBy({
+        by: ['projectId', 'ipAddress'],
+        where: { ipAddress: { not: null } },
+      }),
+    ])
+
+    const accessByProject = new Map<string, Record<string, number>>()
+    for (const group of accessCounts) {
+      const methods = accessByProject.get(group.projectId) || {}
+      methods[group.accessMethod] = group._count._all
+      accessByProject.set(group.projectId, methods)
+    }
+
+    const visitorsByProject = new Map<string, number>()
+    for (const group of visitorGroups) {
+      if (!group.ipAddress) continue
+      visitorsByProject.set(group.projectId, (visitorsByProject.get(group.projectId) || 0) + 1)
+    }
 
     const projectsWithAnalytics = projects.map(project => {
-      const totalDownloads = project.analytics.length
       const displayName = project.companyName || project.recipients[0]?.name || project.recipients[0]?.email || 'Client'
-
-      // Calculate unique visitors by IP address
-      // (sessionId changes on every re-authentication, so IP is the stable identifier)
-      const uniqueVisitors = new Set(
-        project.sharePageAccesses.map(a => a.ipAddress).filter(Boolean)
-      ).size
-
-      // Count by access method
-      const accessByMethod = {
-        OTP: project.sharePageAccesses.filter(a => a.accessMethod === 'OTP').length,
-        PASSWORD: project.sharePageAccesses.filter(a => a.accessMethod === 'PASSWORD').length,
-        GUEST: project.sharePageAccesses.filter(a => a.accessMethod === 'GUEST').length,
-        NONE: project.sharePageAccesses.filter(a => a.accessMethod === 'NONE').length,
-      }
+      const methods = accessByProject.get(project.id) || {}
 
       return {
         id: project.id,
@@ -81,17 +92,23 @@ export async function GET(request: NextRequest) {
         recipientName: displayName,
         recipientEmail: project.companyName ? null : project.recipients[0]?.email || null,
         status: project.status,
-        videoCount: project.videos.length,
-        totalVisits: project.sharePageAccesses.length,
-        uniqueVisits: uniqueVisitors,
-        accessByMethod,
-        totalDownloads,
+        videoCount: project._count.videos,
+        totalVisits: project._count.sharePageAccesses,
+        uniqueVisits: visitorsByProject.get(project.id) || 0,
+        accessByMethod: {
+          OTP: methods.OTP || 0,
+          PASSWORD: methods.PASSWORD || 0,
+          GUEST: methods.GUEST || 0,
+          NONE: methods.NONE || 0,
+        },
+        totalDownloads: project._count.analytics,
         updatedAt: project.updatedAt,
       }
     })
 
     return NextResponse.json({ projects: projectsWithAnalytics })
   } catch (error) {
+    logError('Error loading analytics:', error)
     return NextResponse.json(
       { error: analyticsMessages.unableToProcessRequest || 'Unable to process request' },
       { status: 500 }

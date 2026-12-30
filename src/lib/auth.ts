@@ -3,9 +3,9 @@ import jwt from 'jsonwebtoken'
 import crypto from 'crypto'
 import { prisma } from './db'
 import { verifyPassword } from './encryption'
-import { revokeToken, isTokenRevoked, isUserTokensRevoked } from './token-revocation'
+import { revokeToken, revokeAllUserTokens, isTokenRevoked, isUserTokensRevoked } from './token-revocation'
 import { getRedis } from './redis'
-import { isShareSessionRevoked } from './session-invalidation'
+import { isShareSessionRevoked, isShareAccessRevokedSince } from './session-invalidation'
 import { logError, logWarn } from './logging'
 import { getAdminSessionTimeoutSeconds } from './settings'
 
@@ -150,6 +150,11 @@ export async function verifyShareToken(token: string): Promise<SharePayload | nu
       return null
     }
 
+    // iat has one-second resolution: a token issued in the same second as an invalidation is kept.
+    if (decoded.iat && await isShareAccessRevokedSince(decoded.projectId, decoded.iat * 1000 + 999, decoded.recipientId)) {
+      return null
+    }
+
     return decoded
   } catch {
     return null
@@ -206,7 +211,7 @@ export async function refreshAdminTokens(params: {
   // Signature valid. If this token is already in the revocation blacklist, it was rotated
   // before — this is a reuse attempt. Kill the entire token family for this user.
   if (await isTokenRevoked(refreshToken)) {
-    await revokeTokenFamily(payload.userId)
+    await revokeAllUserTokens(payload.userId)
     return null
   }
 
@@ -215,9 +220,9 @@ export async function refreshAdminTokens(params: {
 
   if (fingerprintHash) {
     const storedFingerprint = await getTokenFingerprint(payload.userId, refreshToken)
+    // Only this token is revoked: a browser update changes the User-Agent too.
     if (storedFingerprint && storedFingerprint !== fingerprintHash) {
       await revokeToken(refreshToken, remainingTtl(refreshToken, ADMIN_REFRESH_SECRET))
-      await revokeTokenFamily(payload.userId)
       return null
     }
   }
@@ -251,37 +256,53 @@ export async function refreshAdminTokens(params: {
   }
 }
 
-async function revokeTokenFamily(userId: string) {
-  // Reuse user-level revocation for blast radius control
-  const redis = getRedis()
-  await redis.setex(`blacklist:user:${userId}`, REFRESH_TOKEN_DURATION, Date.now().toString())
-}
-
 export async function revokePresentedTokens(tokens: { accessToken?: string | null; refreshToken?: string | null }) {
   const { accessToken, refreshToken } = tokens
 
-  if (accessToken) {
-    await revokeToken(accessToken, remainingTtl(accessToken, ADMIN_ACCESS_SECRET))
+  // A TTL of 0 means expired or not signed by us: nothing to revoke.
+  const accessTtl = accessToken ? remainingTtl(accessToken, ADMIN_ACCESS_SECRET) : 0
+  if (accessToken && accessTtl > 0) {
+    await revokeToken(accessToken, accessTtl)
   }
-  if (refreshToken) {
-    await revokeToken(refreshToken, remainingTtl(refreshToken, ADMIN_REFRESH_SECRET))
+  const refreshTtl = refreshToken ? remainingTtl(refreshToken, ADMIN_REFRESH_SECRET) : 0
+  if (refreshToken && refreshTtl > 0) {
+    await revokeToken(refreshToken, refreshTtl)
   }
+}
+
+export function hashUserAgent(request: NextRequest): string {
+  return crypto.createHash('sha256').update(request.headers.get('user-agent') || 'unknown').digest('base64url')
 }
 
 export async function verifyCredentials(usernameOrEmail: string, password: string): Promise<AuthUser | null> {
   try {
-    const user = await prisma.user.findFirst({
+    const candidates = await prisma.user.findMany({
       where: {
-        OR: [{ email: usernameOrEmail }, { username: usernameOrEmail }],
+        OR: [
+          { email: usernameOrEmail },
+          { username: usernameOrEmail },
+          // A backslash is an escape character in the case-insensitive match.
+          ...(usernameOrEmail.includes('\\')
+            ? []
+            : [{ email: { equals: usernameOrEmail, mode: 'insensitive' as const } }]),
+        ],
       },
       select: {
         id: true,
         email: true,
+        username: true,
         name: true,
         role: true,
         password: true,
       },
+      orderBy: { createdAt: 'asc' },
     })
+    // Rows from the case-insensitive match are compared again, so % or _ in the input
+    // cannot select another account. The identifier as typed wins over a case variant.
+    const typedLower = usernameOrEmail.toLowerCase()
+    const user = candidates.find(
+      (candidate) => candidate.email === usernameOrEmail || candidate.username === usernameOrEmail
+    ) ?? candidates.find((candidate) => candidate.email.toLowerCase() === typedLower)
 
     if (!user) {
       await verifyPassword(password, DUMMY_BCRYPT_HASH)
@@ -362,8 +383,14 @@ function remainingTtl(token: string, secret: string | undefined | null): number 
     return fallbackTtl
   }
 
-  const decoded = jwt.decode(token) as jwt.JwtPayload | null
-  if (!decoded?.exp) {
+  // Verified, not just decoded: an unsigned token must not be able to set a blacklist key or its TTL.
+  let decoded: jwt.JwtPayload
+  try {
+    decoded = jwt.verify(token, secret, { algorithms: ['HS256'] }) as jwt.JwtPayload
+  } catch {
+    return 0
+  }
+  if (!decoded.exp) {
     logWarn('[AUTH] Token missing exp claim while computing remaining TTL')
     return fallbackTtl
   }

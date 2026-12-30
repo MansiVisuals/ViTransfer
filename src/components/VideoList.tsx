@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import { useTranslations } from 'next-intl'
 import { Video } from '@prisma/client'
 import { formatDuration, formatFileSize } from '@/lib/utils'
@@ -12,15 +12,18 @@ import { apiPost, apiPatch, apiDelete, apiFetch } from '@/lib/api-client'
 import { VideoAssetUploadQueue } from './VideoAssetUploadQueue'
 import { VideoAssetList } from './VideoAssetList'
 import { logError } from '@/lib/logging'
+import { triggerDownload } from '@/lib/trigger-download'
 
 interface VideoListProps {
   videos: Video[]
-  isAdmin?: boolean
   onRefresh?: () => void
+  /** Reports whether any version has asset uploads queued, running or paused */
+  onUploadActivityChange?: (active: boolean) => void
 }
 
-export default function VideoList({ videos: initialVideos, isAdmin = true, onRefresh }: VideoListProps) {
+export default function VideoList({ videos: initialVideos, onRefresh, onUploadActivityChange }: VideoListProps) {
   const t = useTranslations('videos')
+  const tp = useTranslations('projects')
   const [deletingId, setDeletingId] = useState<string | null>(null)
   const [approvingId, setApprovingId] = useState<string | null>(null)
   const [downloadingId, setDownloadingId] = useState<string | null>(null)
@@ -32,7 +35,10 @@ export default function VideoList({ videos: initialVideos, isAdmin = true, onRef
   const [pendingVideoUpdate, setPendingVideoUpdate] = useState<{ videoId: string; newLabel: string } | null>(null)
   const [reprocessing, setReprocessing] = useState(false)
   const [uploadingAssetsFor, setUploadingAssetsFor] = useState<string | null>(null)
+  // Versions whose asset queue still has work; their queue stays mounted until it is done
+  const [activeAssetUploads, setActiveAssetUploads] = useState<Set<string>>(new Set())
   const [assetRefreshTrigger, setAssetRefreshTrigger] = useState(0)
+  const onUploadActivityChangeRef = useRef(onUploadActivityChange)
 
   const [expandedVersions, setExpandedVersions] = useState<Set<string>>(() => {
     const sorted = [...initialVideos].sort((a, b) => b.version - a.version)
@@ -45,13 +51,43 @@ export default function VideoList({ videos: initialVideos, isAdmin = true, onRef
     setVideos(initialVideos)
   }, [initialVideos])
 
-  // Recalculate expanded versions when videos change (but only if not showing all)
+  // Newest first. A refetch of the same versions leaves the key unchanged.
+  const versionIdsKey = [...initialVideos]
+    .sort((a, b) => b.version - a.version)
+    .map(v => v.id)
+    .join(',')
+
+  // Recalculate expanded versions when the set of versions changes (but only if not showing all)
   useEffect(() => {
     if (!showAllVersions) {
-      const sorted = [...initialVideos].sort((a, b) => b.version - a.version)
-      setExpandedVersions(new Set(sorted[0]?.id ? [sorted[0].id] : []))
+      const latestId = versionIdsKey.split(',')[0]
+      setExpandedVersions(new Set(latestId ? [latestId] : []))
     }
-  }, [initialVideos, showAllVersions])
+  }, [versionIdsKey, showAllVersions])
+
+  const setAssetUploadActive = useCallback((videoId: string, active: boolean) => {
+    setActiveAssetUploads(prev => {
+      if (prev.has(videoId) === active) return prev
+      const next = new Set(prev)
+      if (active) {
+        next.add(videoId)
+      } else {
+        next.delete(videoId)
+      }
+      return next
+    })
+  }, [])
+
+  useEffect(() => {
+    onUploadActivityChangeRef.current = onUploadActivityChange
+  }, [onUploadActivityChange])
+
+  const hasActiveAssetUploads = activeAssetUploads.size > 0
+  useEffect(() => {
+    if (!hasActiveAssetUploads) return
+    onUploadActivityChangeRef.current?.(true)
+    return () => onUploadActivityChangeRef.current?.(false)
+  }, [hasActiveAssetUploads])
 
   const handleDelete = async (videoId: string) => {
     // Prevent double-clicks during deletion
@@ -94,9 +130,6 @@ export default function VideoList({ videos: initialVideos, isAdmin = true, onRef
     setVideos(prev => prev.map(v =>
       v.id === videoId ? { ...v, approved: !currentlyApproved } as Video : v
     ))
-
-    // Trigger immediate UI update for comment section approval banner
-    window.dispatchEvent(new CustomEvent('videoApprovalChanged'))
 
     apiPatch(`/api/videos/${videoId}`, { approved: !currentlyApproved })
       .then(() => {
@@ -142,16 +175,17 @@ export default function VideoList({ videos: initialVideos, isAdmin = true, onRef
     try {
       await apiPatch(`/api/videos/${pendingVideoUpdate.videoId}`, { versionLabel: pendingVideoUpdate.newLabel })
 
-      // Reprocess if requested
-      if (shouldReprocess) {
-        await reprocessVideo(pendingVideoUpdate.videoId)
-      }
+      // The label is saved either way; a failed reprocess is reported on its own
+      const reprocessed = !shouldReprocess || await reprocessVideo(pendingVideoUpdate.videoId)
 
       setEditingId(null)
       setEditValue('')
       setPendingVideoUpdate(null)
       setShowReprocessModal(false)
       await onRefresh?.()
+      if (!reprocessed) {
+        alert(tp('failedToReprocessVideos'))
+      }
     } catch (error) {
       alert(t('failedToUpdateName'))
     } finally {
@@ -159,30 +193,20 @@ export default function VideoList({ videos: initialVideos, isAdmin = true, onRef
     }
   }
 
-  const reprocessVideo = async (videoId: string) => {
+  const reprocessVideo = async (videoId: string): Promise<boolean> => {
     setReprocessing(true)
     try {
       const video = videos.find(v => v.id === videoId)
-      if (!video) return
+      if (!video) return false
 
       await apiPost(`/api/projects/${video.projectId}/reprocess`, { videoIds: [videoId] })
-
+      return true
     } catch (err) {
-      // Don't throw - we still want to save the label
+      logError('Error reprocessing video:', err)
+      return false
     } finally {
       setReprocessing(false)
     }
-  }
-
-  const triggerDownload = (url: string) => {
-    const link = document.createElement('a')
-    link.href = url
-    link.download = ''
-    link.rel = 'noopener'
-    link.style.display = 'none'
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
   }
 
   const handleDownloadVideo = async (videoId: string) => {
@@ -278,7 +302,7 @@ export default function VideoList({ videos: initialVideos, isAdmin = true, onRef
         >
           <ChevronDown className="w-4 h-4" />
         </Button>
-        {isAdmin && video.status === 'READY' && (
+        {video.status === 'READY' && (
           <Button
             variant="ghost"
             size="icon"
@@ -297,18 +321,16 @@ export default function VideoList({ videos: initialVideos, isAdmin = true, onRef
             )}
           </Button>
         )}
-        {isAdmin && (
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7 text-destructive hover:text-destructive hover:bg-destructive-visible"
-            onClick={() => handleDelete(video.id)}
-            disabled={deletingId === video.id}
-            title={t('deleteVideo')}
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-          </Button>
-        )}
+        <Button
+          variant="ghost"
+          size="icon"
+          className="h-7 w-7 text-destructive hover:text-destructive hover:bg-destructive-visible"
+          onClick={() => handleDelete(video.id)}
+          disabled={deletingId === video.id}
+          title={t('deleteVideo')}
+        >
+          <Trash2 className="w-3.5 h-3.5" />
+        </Button>
       </div>
     </div>
   )
@@ -355,7 +377,7 @@ export default function VideoList({ videos: initialVideos, isAdmin = true, onRef
                     {video.status}
                   </span>
                 )}
-                {isAdmin && video.status === 'READY' && (
+                {video.status === 'READY' && (
                   <Button
                     variant="ghost"
                     size="icon"
@@ -381,12 +403,13 @@ export default function VideoList({ videos: initialVideos, isAdmin = true, onRef
                 size="icon"
                 className="h-7 w-7"
                 onClick={() => toggleVersion(video.id)}
+                disabled={activeAssetUploads.has(video.id)}
                 title={t('collapseVersion')}
               >
                 <ChevronUp className="w-3.5 h-3.5" />
               </Button>
             )}
-            {isAdmin && video.status === 'READY' && (
+            {video.status === 'READY' && (
               <Button
                 variant="ghost"
                 size="icon"
@@ -405,18 +428,19 @@ export default function VideoList({ videos: initialVideos, isAdmin = true, onRef
                 )}
               </Button>
             )}
-            {isAdmin && video.status === 'READY' && (
+            {video.status === 'READY' && (
               <Button
                 variant="ghost"
                 size="icon"
                 className="h-7 w-7 text-blue-600 hover:text-blue-700 hover:bg-blue-50 dark:hover:bg-blue-900/20"
                 onClick={() => setUploadingAssetsFor(uploadingAssetsFor === video.id ? null : video.id)}
+                disabled={activeAssetUploads.has(video.id)}
                 title={t('uploadAssets')}
               >
                 <Upload className="w-3.5 h-3.5" />
               </Button>
             )}
-            {isAdmin && video.status === 'READY' && (
+            {video.status === 'READY' && (
               <Button
                 variant="ghost"
                 size="icon"
@@ -428,18 +452,16 @@ export default function VideoList({ videos: initialVideos, isAdmin = true, onRef
                 <Download className="w-3.5 h-3.5" />
               </Button>
             )}
-            {isAdmin && (
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-7 w-7 text-destructive hover:text-destructive hover:bg-destructive-visible"
-                onClick={() => handleDelete(video.id)}
-                disabled={deletingId === video.id}
-                title={t('deleteVideo')}
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-              </Button>
-            )}
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-7 w-7 text-destructive hover:text-destructive hover:bg-destructive-visible"
+              onClick={() => handleDelete(video.id)}
+              disabled={deletingId === video.id}
+              title={t('deleteVideo')}
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </Button>
           </div>
         )}
       </div>
@@ -490,7 +512,7 @@ export default function VideoList({ videos: initialVideos, isAdmin = true, onRef
       )}
 
       {/* Asset upload section */}
-      {isAdmin && uploadingAssetsFor === video.id && video.status === 'READY' && (
+      {(uploadingAssetsFor === video.id || activeAssetUploads.has(video.id)) && video.status === 'READY' && (
         <div className="mt-2 pt-2 border-t space-y-2">
           <div>
             <h5 className="text-sm font-medium mb-2">{t('uploadAdditionalAssets')}</h5>
@@ -501,13 +523,14 @@ export default function VideoList({ videos: initialVideos, isAdmin = true, onRef
                 setAssetRefreshTrigger(prev => prev + 1) // Trigger asset list refresh
                 onRefresh?.()
               }}
+              onActiveChange={(active) => setAssetUploadActive(video.id, active)}
             />
           </div>
         </div>
       )}
 
-      {/* Asset list section - always visible for READY videos if admin */}
-      {isAdmin && video.status === 'READY' && (
+      {/* Asset list section - always visible for READY videos */}
+      {video.status === 'READY' && (
         <div className="mt-1.5 pt-1.5 border-t">
           <VideoAssetList
             videoId={video.id}
@@ -558,7 +581,7 @@ export default function VideoList({ videos: initialVideos, isAdmin = true, onRef
       )}
 
       {sortedVideos.map((video) => {
-        const isExpanded = expandedVersions.has(video.id)
+        const isExpanded = expandedVersions.has(video.id) || activeAssetUploads.has(video.id)
         const isLatest = video.id === latestVideoId
 
         if (isExpanded) {

@@ -2,10 +2,11 @@ import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db'
 import { downloadFile, sanitizeFilenameForHeader, isS3Mode } from '@/lib/storage'
 import { s3GetPresignedDownloadUrl, s3GetPresignedStreamUrl } from '@/lib/s3-storage'
-import { rateLimit } from '@/lib/rate-limit'
+import { rateLimitByIp } from '@/lib/rate-limit'
 import { verifyAlbumAccessToken, trackPhotoDownload } from '@/lib/photo-access'
-import { isRawPhotoMime } from '@/lib/file-validation'
+import { isRawPhotoMime, sanitizeContentType } from '@/lib/file-validation'
 import { getSecuritySettings } from '@/lib/video-access'
+import { isShareSessionRevoked, isShareAccessRevokedSince } from '@/lib/session-invalidation'
 import { Readable } from 'stream'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
@@ -42,7 +43,7 @@ export async function GET(
     // FS mode serves every grid tile from here, one request per photo, so the
     // ceiling has to clear a scroll through several 200-photo pages. S3 mode
     // barely touches this route — the grid links presigned objects directly.
-    const rateLimitResult = await rateLimit(request, {
+    const rateLimitResult = await rateLimitByIp(request, {
       windowMs: 60 * 1000,
       maxRequests: Math.max(securitySettings.ipRateLimit, 1200),
       message: photoMessages.tooManyRequests || 'Too many requests. Please slow down.',
@@ -58,6 +59,15 @@ export async function GET(
       return NextResponse.json({ error: photoMessages.accessDenied || 'Access denied' }, { status: 403 })
     }
 
+    // A token outlives its share session unless revocation is checked here.
+    if (
+      !verifiedToken.isAdmin &&
+      (await isShareSessionRevoked(verifiedToken.sessionId) ||
+        await isShareAccessRevokedSince(verifiedToken.projectId, verifiedToken.createdAt))
+    ) {
+      return NextResponse.json({ error: photoMessages.accessDenied || 'Access denied' }, { status: 403 })
+    }
+
     const photo = await prisma.photo.findUnique({
       where: { id: photoId },
       include: {
@@ -65,7 +75,7 @@ export async function GET(
           select: {
             id: true,
             projectId: true,
-            project: { select: { allowPhotoDownload: true } },
+            project: { select: { allowPhotoDownload: true, status: true } },
           },
         },
       },
@@ -75,7 +85,8 @@ export async function GET(
       !photo ||
       photo.albumId !== verifiedToken.albumId ||
       photo.album.projectId !== verifiedToken.projectId ||
-      !photo.uploadCompletedAt
+      !photo.uploadCompletedAt ||
+      (!verifiedToken.isAdmin && photo.album.project.status === 'ARCHIVED')
     ) {
       return NextResponse.json({ error: photoMessages.photoNotFound || 'Photo not found' }, { status: 404 })
     }
@@ -115,14 +126,14 @@ export async function GET(
     }
 
     const servingWebp = useThumb || (useWebpRendition && !!photo.previewPath)
-    const contentType = servingWebp ? 'image/webp' : photo.fileType
+    const contentType = servingWebp ? 'image/webp' : sanitizeContentType(photo.fileType)
 
     // S3 mode: redirect the browser straight to the object, same as videos.
     // Proxying every tile through the app holds one SDK socket per in-flight
     // request against a pool of 50, so a grid of thumbnails starves itself.
     if (isS3Mode()) {
       const presignedUrl = isDownload
-        ? await s3GetPresignedDownloadUrl(filePath, 3600, sanitizeFilenameForHeader(photo.fileName), photo.fileType)
+        ? await s3GetPresignedDownloadUrl(filePath, 3600, sanitizeFilenameForHeader(photo.fileName), sanitizeContentType(photo.fileType))
         : await s3GetPresignedStreamUrl(filePath, 300, contentType)
       return NextResponse.redirect(presignedUrl, {
         status: 302,

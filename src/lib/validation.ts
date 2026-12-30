@@ -2,6 +2,7 @@ import { z } from 'zod'
 import DOMPurify from 'isomorphic-dompurify'
 import { isValidTimecode } from '@/lib/timecode'
 import { NextResponse } from 'next/server'
+import { NOTIFICATION_EVENT_TYPES } from '@/lib/external-notifications/constants'
 
 // COMMON SCHEMAS
 // ============================================================================
@@ -23,24 +24,24 @@ export const passwordSchema = z
   .regex(/[0-9]/, 'Password must contain at least one number')
   .regex(/[^A-Za-z0-9]/, 'Password must contain at least one special character')
 
-export const usernameSchema = z
+const usernameSchema = z
   .string()
   .min(3, 'Username must be at least 3 characters')
   .max(50, 'Username must not exceed 50 characters')
   .regex(/^[a-zA-Z0-9_-]+$/, 'Username can only contain letters, numbers, hyphens, and underscores')
   .transform(username => username.trim())
 
-export const safeStringSchema = (minLength = 1, maxLength = 255) =>
+const safeStringSchema = (minLength = 1, maxLength = 255) =>
   z
     .string()
     .min(minLength)
     .max(maxLength)
     .trim()
-    .refine(val => !/<script|javascript:|on\w+=/i.test(val), {
+    .refine(val => !/<script|javascript:|\bon\w+\s*=/i.test(val), {
       message: 'Invalid characters detected'
     })
 
-export const contentSchema = z
+const contentSchema = z
   .string()
   .min(1, 'Content cannot be empty')
   .max(10000, 'Content must not exceed 10,000 characters')
@@ -54,11 +55,11 @@ export const contentSchema = z
     })
   })
 
-export const cuidSchema = z
+const cuidSchema = z
   .string()
   .regex(/^c[a-z0-9]{24}$/, 'Invalid ID format')
 
-export const urlSchema = z
+const urlSchema = z
   .string()
   .url('Invalid URL format')
   .max(2048, 'URL too long')
@@ -83,7 +84,7 @@ function isMetadataServiceHost(hostname: string): boolean {
 
 // URL schema for outbound notification destinations: format-validated AND blocks
 // cloud-metadata hosts that have no legitimate notification use case.
-export const notificationUrlSchema = urlSchema
+const notificationUrlSchema = urlSchema
   .refine(
     (val) => {
       try {
@@ -102,14 +103,7 @@ export const notificationUrlSchema = urlSchema
 // NOTIFICATION SCHEMAS (External providers via worker)
 // ============================================================================
 
-const notificationEventTypeSchema = z.enum([
-  'SHARE_ACCESS',
-  'ADMIN_ACCESS',
-  'CLIENT_COMMENT',
-  'VIDEO_APPROVAL',
-  'SECURITY_ALERT',
-  'TEST',
-])
+const notificationEventTypeSchema = z.enum([...NOTIFICATION_EVENT_TYPES, 'TEST'])
 
 const notificationSecretSchema = z.string().min(1).max(512).trim()
 
@@ -203,6 +197,12 @@ export const createUserSchema = z.object({
   password: passwordSchema,
   name: safeStringSchema(1, 255).optional(),
   role: z.enum(['ADMIN']).optional()
+})
+
+export const updateUserProfileSchema = z.object({
+  email: emailSchema.optional(),
+  username: usernameSchema.optional(),
+  name: safeStringSchema(1, 255).optional(),
 })
 
 export const loginSchema = z.object({
@@ -340,10 +340,6 @@ export const updateProjectSchema = z.object({
     .optional(),
   clientNotificationDay: z.number().int().min(0).max(6).nullable().optional()
 })
-
-// ============================================================================
-// VIDEO SCHEMAS
-// ============================================================================
 
 // ============================================================================
 // COMMENT SCHEMAS

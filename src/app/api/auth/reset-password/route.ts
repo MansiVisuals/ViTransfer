@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db'
-import { rateLimit } from '@/lib/rate-limit'
+import { rateLimitByIp } from '@/lib/rate-limit'
 import { safeParseBodyTolerant } from '@/lib/validation'
-import { verifyPasswordResetTokenWithReason } from '@/lib/password-reset'
+import { verifyPasswordResetTokenWithReason, PASSWORD_RESET_TOKEN_MINUTES } from '@/lib/password-reset'
 import { hashPassword, validatePassword } from '@/lib/encryption'
 import { invalidateAdminSessions } from '@/lib/session-invalidation'
 import { logSecurityEvent } from '@/lib/video-access'
@@ -21,7 +21,7 @@ export async function POST(request: NextRequest) {
   const messages = await loadLocaleMessages(locale).catch(() => null)
   const authMessages = messages?.auth || {}
 
-  const rateLimitResult = await rateLimit(request, {
+  const rateLimitResult = await rateLimitByIp(request, {
     windowMs: 15 * 60 * 1000,
     maxRequests: 5,
     message: authMessages.tooManyPasswordResetAttempts || 'Too many password reset attempts. Please try again later.',
@@ -143,6 +143,25 @@ export async function POST(request: NextRequest) {
       )
     }
 
+    // A completed reset ends every reset link issued before it.
+    const supersededKey = `password_reset_superseded:${user.id}`
+    const supersededAt = Number(await redis.get(supersededKey)) || 0
+    if (payload.issuedAt <= supersededAt) {
+      await logSecurityEvent({
+        type: 'ADMIN_PASSWORD_RESET_TOKEN_INVALID',
+        severity: 'WARNING',
+        ipAddress: getClientIpAddress(request),
+        details: {
+          reason: 'Token issued before a completed reset',
+          userId: user.id,
+        },
+      })
+      return NextResponse.json(
+        { error: authMessages.invalidOrExpiredResetToken || 'Invalid or expired reset token' },
+        { status: 400 }
+      )
+    }
+
     const hashedPassword = await hashPassword(newPassword)
 
     await prisma.user.update({
@@ -152,6 +171,10 @@ export async function POST(request: NextRequest) {
 
     // Invalidate all sessions (force re-login everywhere)
     await invalidateAdminSessions(user.id)
+
+    await redis
+      .set(supersededKey, Date.now().toString(), 'EX', PASSWORD_RESET_TOKEN_MINUTES * 60)
+      .catch((error) => logError('[PASSWORD_RESET] Failed to invalidate older reset links:', error))
 
     // Log security event (includes email for server-side audit trail)
     await logSecurityEvent({

@@ -103,15 +103,32 @@ export function containsSuspiciousPatterns(content: string): boolean {
   if (!content) return false
 
   const suspiciousPatterns = [
-    // JavaScript protocol
-    /javascript:/gi,
+    // JavaScript protocol inside a tag; the word in running text is harmless
+    /<[^<>]*javascript:/i,
     // Data URLs (can contain scripts)
     /data:text\/html/gi,
     // VBScript (legacy IE)
     /vbscript:/gi,
-    // On event handlers (should be caught by DOMPurify, but double-check)
-    /on\w+\s*=/gi,
+    // Event handler attribute inside a tag (DOMPurify strips them as well). Quoted
+    // values are skipped, so a link to ?onboarding=1 is not read as one.
+    /<[a-z][^<>"']*(?:(?:"[^"]*"|'[^']*')[^<>"']*)*(?:[\s/]|(?<=["']))on\w+\s*=/i,
   ]
 
   return suspiciousPatterns.some(pattern => pattern.test(content))
+}
+
+/**
+ * Sanitize an uploaded SVG with DOMPurify's SVG profile, which drops scripts,
+ * event handlers, foreignObject, <use> and animation elements.
+ *
+ * @returns The sanitized SVG, or null if the input is not an SVG
+ */
+export function sanitizeSvg(svgText: string): string | null {
+  const clean = DOMPurify.sanitize(svgText, {
+    USE_PROFILES: { svg: true, svgFilters: true },
+    ALLOW_DATA_ATTR: false,
+  })
+
+  if (!clean || !clean.trim().toLowerCase().startsWith('<svg')) return null
+  return clean
 }

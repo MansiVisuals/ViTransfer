@@ -1,11 +1,14 @@
 import { decrypt, encrypt } from './encryption'
 
+export const PASSWORD_RESET_TOKEN_MINUTES = 30
+
 type PasswordResetPayloadV1 = {
   v: 1
   t: 'password_reset'
   uid: string
   em: string
   exp: number
+  iat?: number
 }
 
 /** Generate a secure password reset token */
@@ -14,8 +17,9 @@ export function generatePasswordResetToken(input: {
   userEmail: string
   expiresInMinutes?: number
 }): string {
-  const expiresInMinutes = input.expiresInMinutes ?? 30 // 30 minutes default
-  const exp = Date.now() + expiresInMinutes * 60 * 1000
+  const expiresInMinutes = input.expiresInMinutes ?? PASSWORD_RESET_TOKEN_MINUTES
+  const iat = Date.now()
+  const exp = iat + expiresInMinutes * 60 * 1000
 
   const payload: PasswordResetPayloadV1 = {
     v: 1,
@@ -23,6 +27,7 @@ export function generatePasswordResetToken(input: {
     uid: input.userId,
     em: input.userEmail.toLowerCase().trim(),
     exp,
+    iat,
   }
 
   return encrypt(JSON.stringify(payload))
@@ -34,7 +39,7 @@ export function generatePasswordResetToken(input: {
  */
 export function verifyPasswordResetTokenWithReason(token: string): {
   valid: true
-  payload: { userId: string; userEmail: string }
+  payload: { userId: string; userEmail: string; issuedAt: number }
 } | {
   valid: false
   reason: 'invalid' | 'expired'
@@ -57,6 +62,10 @@ export function verifyPasswordResetTokenWithReason(token: string): {
       payload: {
         userId: payload.uid,
         userEmail: payload.em,
+        // A token without iat was issued with the default lifetime.
+        issuedAt: typeof payload.iat === 'number'
+          ? payload.iat
+          : payload.exp - PASSWORD_RESET_TOKEN_MINUTES * 60 * 1000,
       },
     }
   } catch {

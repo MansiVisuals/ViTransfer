@@ -7,6 +7,7 @@ import { generateAlbumAccessToken } from '@/lib/photo-access'
 import { z } from 'zod'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
+import { safeParseBody } from '@/lib/validation'
 
 export const runtime = 'nodejs'
 
@@ -35,18 +36,19 @@ export async function GET(
   try {
     const project = await prisma.project.findUnique({
       where: { id: projectId },
-      select: { id: true, sharePassword: true, authMode: true, guestShowPhotos: true },
+      select: { id: true, authMode: true, guestShowPhotos: true },
     })
 
     if (!project) {
       return NextResponse.json({ error: photoMessages.projectNotFound || 'Project not found' }, { status: 404 })
     }
 
-    const accessCheck = await verifyProjectAccess(request, project.id, project.sharePassword, project.authMode, {
+    const accessCheck = await verifyProjectAccess(request, project.id, project.authMode, {
       allowGuest: project.guestShowPhotos,
       requiredPermission: 'view',
     })
-    if (!accessCheck.authorized) {
+    const sessionId = accessCheck.shareTokenSessionId
+    if (!accessCheck.authorized || !sessionId) {
       return NextResponse.json({ error: photoMessages.unauthorized || 'Unauthorized' }, { status: 403 })
     }
 
@@ -66,8 +68,6 @@ export async function GET(
         },
       },
     })
-
-    const sessionId = accessCheck.shareTokenSessionId || `guest:${Date.now()}`
 
     // Mint a content token per album so covers can render (cached per session).
     // Cover: admin-selected photo when set (and processed), else first photo.
@@ -128,7 +128,9 @@ export async function POST(
       return NextResponse.json({ error: photoMessages.projectNotFound || 'Project not found' }, { status: 404 })
     }
 
-    const body = await request.json()
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data
     const parsed = createAlbumSchema.safeParse(body)
     if (!parsed.success) {
       return NextResponse.json({ error: photoMessages.invalidAlbumName || 'Invalid album name' }, { status: 400 })

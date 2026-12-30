@@ -4,15 +4,16 @@ import { useState, useRef, useEffect, useCallback, useMemo } from 'react'
 import { useTranslations } from 'next-intl'
 import { Comment } from '@prisma/client'
 import { Play, Pause, Volume2, VolumeX, Maximize, Minimize, SkipBack, SkipForward, Repeat } from 'lucide-react'
-import { getUserColor } from '@/lib/utils'
-import { timecodeToSeconds, timecodeToSeekSeconds, secondsToTimecode, formatCommentTimestamp } from '@/lib/timecode'
+import { getUserColor, formatTimestamp } from '@/lib/utils'
+import { COLOR_MAP, initialsFromName } from '@/components/InitialsAvatar'
+import { timecodeToSeconds, timecodeToSeekSeconds, formatTimeWithMode } from '@/lib/timecode'
+import { commentHtmlToText } from '@/lib/comment-preview'
 
 type CommentWithReplies = Comment & {
   replies?: Comment[]
 }
 
 interface CustomVideoControlsProps {
-  videoRef: React.RefObject<HTMLVideoElement>
   videoDuration: number
   currentTime: number
   isPlaying: boolean
@@ -30,259 +31,8 @@ interface CustomVideoControlsProps {
   comments?: CommentWithReplies[]
   videoFps?: number
   videoId?: string
-  isAdmin?: boolean
   timestampDisplayMode?: 'TIMECODE' | 'AUTO'
   onMarkerClick?: (commentId: string) => void // Callback when a timeline marker is clicked
-}
-
-// Color map for marker backgrounds - IDENTICAL to InitialsAvatar component
-const COLOR_MAP: Record<string, { bg: string; ring: string; text: string }> = {
-  'border-gray-500': {
-    bg: 'bg-gray-500/20 dark:bg-gray-500/30',
-    ring: 'ring-gray-500/30',
-    text: 'text-gray-700 dark:text-gray-100',
-  },
-  'border-red-500': {
-    bg: 'bg-red-500/20 dark:bg-red-500/30',
-    ring: 'ring-red-500/30',
-    text: 'text-red-700 dark:text-red-100',
-  },
-  'border-orange-500': {
-    bg: 'bg-orange-500/20 dark:bg-orange-500/30',
-    ring: 'ring-orange-500/30',
-    text: 'text-orange-700 dark:text-orange-100',
-  },
-  'border-amber-500': {
-    bg: 'bg-amber-500/20 dark:bg-amber-500/30',
-    ring: 'ring-amber-500/30',
-    text: 'text-amber-800 dark:text-amber-100',
-  },
-  'border-yellow-400': {
-    bg: 'bg-yellow-400/25 dark:bg-yellow-400/30',
-    ring: 'ring-yellow-400/30',
-    text: 'text-yellow-900 dark:text-yellow-100',
-  },
-  'border-lime-500': {
-    bg: 'bg-lime-500/20 dark:bg-lime-500/30',
-    ring: 'ring-lime-500/30',
-    text: 'text-lime-800 dark:text-lime-100',
-  },
-  'border-green-500': {
-    bg: 'bg-green-500/20 dark:bg-green-500/30',
-    ring: 'ring-green-500/30',
-    text: 'text-green-800 dark:text-green-100',
-  },
-  'border-emerald-500': {
-    bg: 'bg-emerald-500/20 dark:bg-emerald-500/30',
-    ring: 'ring-emerald-500/30',
-    text: 'text-emerald-800 dark:text-emerald-100',
-  },
-  'border-pink-500': {
-    bg: 'bg-pink-500/20 dark:bg-pink-500/30',
-    ring: 'ring-pink-500/30',
-    text: 'text-pink-800 dark:text-pink-100',
-  },
-  'border-rose-500': {
-    bg: 'bg-rose-500/20 dark:bg-rose-500/30',
-    ring: 'ring-rose-500/30',
-    text: 'text-rose-800 dark:text-rose-100',
-  },
-  'border-fuchsia-500': {
-    bg: 'bg-fuchsia-500/20 dark:bg-fuchsia-500/30',
-    ring: 'ring-fuchsia-500/30',
-    text: 'text-fuchsia-800 dark:text-fuchsia-100',
-  },
-  'border-teal-500': {
-    bg: 'bg-teal-500/20 dark:bg-teal-500/30',
-    ring: 'ring-teal-500/30',
-    text: 'text-teal-800 dark:text-teal-100',
-  },
-  'border-cyan-500': {
-    bg: 'bg-cyan-500/20 dark:bg-cyan-500/30',
-    ring: 'ring-cyan-500/30',
-    text: 'text-cyan-800 dark:text-cyan-100',
-  },
-  'border-sky-500': {
-    bg: 'bg-sky-500/20 dark:bg-sky-500/30',
-    ring: 'ring-sky-500/30',
-    text: 'text-sky-800 dark:text-sky-100',
-  },
-  'border-blue-500': {
-    bg: 'bg-blue-500/20 dark:bg-blue-500/30',
-    ring: 'ring-blue-500/30',
-    text: 'text-blue-800 dark:text-blue-100',
-  },
-  'border-indigo-500': {
-    bg: 'bg-indigo-500/20 dark:bg-indigo-500/30',
-    ring: 'ring-indigo-500/30',
-    text: 'text-indigo-800 dark:text-indigo-100',
-  },
-  'border-violet-500': {
-    bg: 'bg-violet-500/20 dark:bg-violet-500/30',
-    ring: 'ring-violet-500/30',
-    text: 'text-violet-800 dark:text-violet-100',
-  },
-  'border-purple-500': {
-    bg: 'bg-purple-500/20 dark:bg-purple-500/30',
-    ring: 'ring-purple-500/30',
-    text: 'text-purple-800 dark:text-purple-100',
-  },
-  'border-red-600': {
-    bg: 'bg-red-600/20 dark:bg-red-600/30',
-    ring: 'ring-red-600/30',
-    text: 'text-red-900 dark:text-red-100',
-  },
-  'border-orange-600': {
-    bg: 'bg-orange-600/20 dark:bg-orange-600/30',
-    ring: 'ring-orange-600/30',
-    text: 'text-orange-900 dark:text-orange-100',
-  },
-  'border-yellow-500': {
-    bg: 'bg-yellow-500/25 dark:bg-yellow-500/30',
-    ring: 'ring-yellow-500/30',
-    text: 'text-yellow-900 dark:text-yellow-100',
-  },
-  // Sender palette (darker, earth tones)
-  'border-amber-700': {
-    bg: 'bg-amber-700/15 dark:bg-amber-700/30',
-    ring: 'ring-amber-600/30',
-    text: 'text-amber-900 dark:text-amber-50',
-  },
-  'border-orange-800': {
-    bg: 'bg-orange-800/15 dark:bg-orange-800/30',
-    ring: 'ring-orange-700/30',
-    text: 'text-orange-950 dark:text-orange-50',
-  },
-  'border-stone-600': {
-    bg: 'bg-stone-600/15 dark:bg-stone-600/30',
-    ring: 'ring-stone-500/30',
-    text: 'text-stone-900 dark:text-stone-50',
-  },
-  'border-yellow-700': {
-    bg: 'bg-yellow-700/15 dark:bg-yellow-700/30',
-    ring: 'ring-yellow-600/30',
-    text: 'text-yellow-950 dark:text-yellow-50',
-  },
-  'border-lime-700': {
-    bg: 'bg-lime-700/15 dark:bg-lime-700/30',
-    ring: 'ring-lime-600/30',
-    text: 'text-lime-950 dark:text-lime-50',
-  },
-  'border-green-700': {
-    bg: 'bg-green-700/15 dark:bg-green-700/30',
-    ring: 'ring-green-600/30',
-    text: 'text-green-950 dark:text-green-50',
-  },
-  'border-emerald-800': {
-    bg: 'bg-emerald-800/15 dark:bg-emerald-800/30',
-    ring: 'ring-emerald-700/30',
-    text: 'text-emerald-950 dark:text-emerald-50',
-  },
-  'border-teal-800': {
-    bg: 'bg-teal-800/15 dark:bg-teal-800/30',
-    ring: 'ring-teal-700/30',
-    text: 'text-teal-950 dark:text-teal-50',
-  },
-  'border-slate-600': {
-    bg: 'bg-slate-600/15 dark:bg-slate-600/30',
-    ring: 'ring-slate-500/30',
-    text: 'text-slate-900 dark:text-slate-50',
-  },
-  'border-zinc-600': {
-    bg: 'bg-zinc-600/15 dark:bg-zinc-600/30',
-    ring: 'ring-zinc-500/30',
-    text: 'text-zinc-900 dark:text-zinc-50',
-  },
-  'border-amber-800': {
-    bg: 'bg-amber-800/15 dark:bg-amber-800/30',
-    ring: 'ring-amber-700/30',
-    text: 'text-amber-950 dark:text-amber-50',
-  },
-  'border-yellow-800': {
-    bg: 'bg-yellow-800/15 dark:bg-yellow-800/30',
-    ring: 'ring-yellow-700/30',
-    text: 'text-yellow-950 dark:text-yellow-50',
-  },
-  'border-lime-800': {
-    bg: 'bg-lime-800/15 dark:bg-lime-800/30',
-    ring: 'ring-lime-700/30',
-    text: 'text-lime-950 dark:text-lime-50',
-  },
-  'border-green-800': {
-    bg: 'bg-green-800/15 dark:bg-green-800/30',
-    ring: 'ring-green-700/30',
-    text: 'text-green-950 dark:text-green-50',
-  },
-  'border-teal-700': {
-    bg: 'bg-teal-700/15 dark:bg-teal-700/30',
-    ring: 'ring-teal-600/30',
-    text: 'text-teal-950 dark:text-teal-50',
-  },
-  'border-cyan-800': {
-    bg: 'bg-cyan-800/15 dark:bg-cyan-800/30',
-    ring: 'ring-cyan-700/30',
-    text: 'text-cyan-950 dark:text-cyan-50',
-  },
-  'border-stone-700': {
-    bg: 'bg-stone-700/15 dark:bg-stone-700/30',
-    ring: 'ring-stone-600/30',
-    text: 'text-stone-950 dark:text-stone-50',
-  },
-  'border-slate-700': {
-    bg: 'bg-slate-700/15 dark:bg-slate-700/30',
-    ring: 'ring-slate-600/30',
-    text: 'text-slate-950 dark:text-slate-50',
-  },
-  'border-neutral-600': {
-    bg: 'bg-neutral-600/15 dark:bg-neutral-600/30',
-    ring: 'ring-neutral-500/30',
-    text: 'text-neutral-900 dark:text-neutral-50',
-  },
-  'border-orange-900': {
-    bg: 'bg-orange-900/15 dark:bg-orange-900/30',
-    ring: 'ring-orange-800/30',
-    text: 'text-orange-950 dark:text-orange-50',
-  },
-}
-
-function initialsFromName(name: string | null | undefined): string {
-  const value = (name || '').trim()
-  if (!value) return '?'
-
-  const parts = value.split(/\s+/).filter(Boolean)
-  if (parts.length === 1) {
-    const word = parts[0]
-    return word.slice(0, Math.min(2, word.length)).toUpperCase()
-  }
-
-  const first = parts[0][0] || ''
-  const last = parts[parts.length - 1][0] || ''
-  const initials = `${first}${last}`.trim()
-  return initials ? initials.toUpperCase() : '?'
-}
-
-function formatTime(seconds: number): string {
-  if (!seconds || isNaN(seconds) || !isFinite(seconds)) return '0:00'
-  const mins = Math.floor(seconds / 60)
-  const secs = Math.floor(seconds % 60)
-  return `${mins}:${secs.toString().padStart(2, '0')}`
-}
-
-function formatTimeWithMode(
-  seconds: number,
-  fps: number,
-  videoDurationSeconds: number,
-  mode: 'TIMECODE' | 'AUTO'
-): string {
-  if (!seconds || isNaN(seconds) || !isFinite(seconds)) return mode === 'TIMECODE' ? '00:00:00:00' : '0:00'
-  
-  const timecode = secondsToTimecode(seconds, fps)
-  return formatCommentTimestamp({
-    timecode,
-    fps,
-    videoDurationSeconds,
-    mode,
-  })
 }
 
 interface MarkerData {
@@ -303,7 +53,6 @@ interface RangeBarData {
 }
 
 export default function CustomVideoControls({
-  videoRef: _videoRef,
   videoDuration,
   currentTime,
   isPlaying,
@@ -321,7 +70,6 @@ export default function CustomVideoControls({
   comments = [],
   videoFps = 24,
   videoId = '',
-  isAdmin: _isAdmin = false,
   timestampDisplayMode = 'TIMECODE',
   onMarkerClick,
 }: CustomVideoControlsProps) {
@@ -356,8 +104,6 @@ export default function CustomVideoControls({
         // Use isInternal from comment, default to false if not present (client comment)
         const isCommentInternal = (comment as any).isInternal ?? false
         const colorKey = getUserColor(effectiveAuthorName, isCommentInternal).border
-        const rawContent = comment.content ?? ''
-        const normalizedContent = rawContent.replace(/[<>]/g, ' ')
 
         return {
           id: comment.id,
@@ -365,7 +111,7 @@ export default function CustomVideoControls({
           authorName: effectiveAuthorName,
           initials: initialsFromName(effectiveAuthorName),
           colorKey,
-          content: normalizedContent.slice(0, 100),
+          content: commentHtmlToText(comment.content).slice(0, 100),
           position: Math.min(98, Math.max(2, (timestamp / videoDuration) * 100)),
         }
       })
@@ -423,21 +169,17 @@ export default function CustomVideoControls({
     return groups
   }, [markers, videoDuration])
 
-  const handleTimelineClick = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+  const handleTimelineMouseDown = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    setIsDragging(true)
     if (!timelineRef.current || !videoDuration) return
-    
+
     const rect = timelineRef.current.getBoundingClientRect()
     const x = e.clientX - rect.left
     const percentage = Math.max(0, Math.min(1, x / rect.width))
     const time = percentage * videoDuration
-    
+
     onSeek(time)
   }, [videoDuration, onSeek])
-
-  const handleTimelineMouseDown = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
-    setIsDragging(true)
-    handleTimelineClick(e)
-  }, [handleTimelineClick])
 
   const handleTimelineTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
     if (!timelineRef.current || !videoDuration) return
@@ -566,7 +308,6 @@ export default function CustomVideoControls({
           ref={timelineRef}
           className="relative h-10 sm:h-12 group cursor-pointer touch-none"
           onMouseDown={handleTimelineMouseDown}
-          onClick={handleTimelineClick}
           onMouseMove={handleTimelineMouseMove}
           onMouseLeave={handleTimelineMouseLeave}
           onTouchStart={handleTimelineTouchStart}
@@ -637,7 +378,7 @@ export default function CustomVideoControls({
                     ${colors.bg} ${colors.ring} ${colors.text}
                     ${isHovered ? 'scale-125 shadow-xl z-30' : 'z-10'}
                   `}
-                  aria-label={`Comment by ${primaryMarker.authorName || tComments('anonymous')} at ${formatTime(primaryMarker.timestamp)}`}
+                  aria-label={`Comment by ${primaryMarker.authorName || tComments('anonymous')} at ${formatTimestamp(primaryMarker.timestamp)}`}
                 >
                   <span className="text-[11px] sm:text-xs font-semibold leading-none">
                     {primaryMarker.initials}
@@ -681,7 +422,7 @@ export default function CustomVideoControls({
                               </span>
                             </div>
                             <span className="text-[9px] text-white/70 font-mono">
-                              {formatTime(marker.timestamp)}
+                              {formatTimestamp(marker.timestamp)}
                             </span>
                           </div>
                           <p className="text-[10px] text-white/80 leading-relaxed line-clamp-2 pl-6">
@@ -718,7 +459,7 @@ export default function CustomVideoControls({
                 transform: 'translateX(-50%)',
               }}
             >
-              {formatTime(hoveredTime)}
+              {formatTimestamp(hoveredTime)}
             </div>
           )}
         </div>

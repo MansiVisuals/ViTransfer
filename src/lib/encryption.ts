@@ -47,6 +47,7 @@ if (!skipValidation && !process.env.ENCRYPTION_KEY) {
 const ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'DEV_ONLY_INSECURE_KEY_32BYTES!'
 const ALGORITHM = 'aes-256-gcm'
 const IV_LENGTH = 16
+const AUTH_TAG_LENGTH = 16
 
 /**
  * Validate that encryption key is configured properly (runtime check)
@@ -70,18 +71,23 @@ function validateEncryptionKey(): void {
 /**
  * Derive encryption key using scrypt (Key Derivation Function)
  */
+let cachedEncryptionKey: Buffer | null = null
+
 function getEncryptionKey(): Buffer {
+  if (cachedEncryptionKey) return cachedEncryptionKey
+
   const crypto = getCrypto()
 
   // Fixed salt for deterministic key derivation
   const salt = 'vitransfer-encryption-v1'
 
   // N=1024, r=8, p=1 provides good security with minimal performance impact
-  return crypto.scryptSync(ENCRYPTION_KEY, salt, 32, {
+  cachedEncryptionKey = crypto.scryptSync(ENCRYPTION_KEY, salt, 32, {
     N: 1024,
     r: 8,
     p: 1
   })
+  return cachedEncryptionKey
 }
 
 /**
@@ -135,7 +141,12 @@ export function decrypt(encryptedText: string): string {
     const iv = Buffer.from(parts[0], 'hex')
     const authTag = Buffer.from(parts[1], 'hex')
     const encrypted = parts[2]
-    
+
+    // GCM accepts truncated tags unless the length is pinned.
+    if (authTag.length !== AUTH_TAG_LENGTH) {
+      throw new Error('Invalid encrypted data format')
+    }
+
     const decipher = crypto.createDecipheriv(ALGORITHM, key, iv)
     decipher.setAuthTag(authTag)
     
@@ -280,14 +291,17 @@ export function validatePassword(password: string): {
   // Check for sequential characters (e.g., "1234", "abcd")
   const sequences = ['0123456789', 'abcdefghijklmnopqrstuvwxyz', 'qwertyuiop', 'asdfghjkl', 'zxcvbnm']
   const lowerPassword = password.toLowerCase()
-  for (const seq of sequences) {
+  const hasSequence = sequences.some((seq) => {
     for (let i = 0; i <= seq.length - 4; i++) {
       const subseq = seq.substring(i, i + 4)
       if (lowerPassword.includes(subseq) || lowerPassword.includes(subseq.split('').reverse().join(''))) {
-        errors.push('Password contains sequential characters')
-        break
+        return true
       }
     }
+    return false
+  })
+  if (hasSequence) {
+    errors.push('Password contains sequential characters')
   }
   
   let strength: 'weak' | 'medium' | 'strong' = 'weak'

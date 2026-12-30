@@ -1,22 +1,27 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { rateLimit } from '@/lib/rate-limit'
+import { rateLimitByIp } from '@/lib/rate-limit'
 import { parseBearerToken } from '@/lib/auth'
 import {
   verifyPortalSession,
   revokePortalSession,
   remainingPortalTokenSeconds,
 } from '@/lib/portal-token'
+import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
 
 export const runtime = 'nodejs'
 
 export async function POST(request: NextRequest) {
+  const locale = await getConfiguredLocale().catch(() => 'en')
+  const messages = await loadLocaleMessages(locale).catch(() => null)
+  const authMessages = messages?.auth || {}
+
   try {
     // Mirrors auth/logout — caps denylist-write spam from a stolen JWT.
-    const limit = await rateLimit(request, {
+    const limit = await rateLimitByIp(request, {
       windowMs: 60 * 1000,
       maxRequests: 60,
-      message: 'Too many logout attempts. Please try again later.',
+      message: authMessages.tooManyLogoutAttempts || 'Too many logout attempts. Please try again later.',
     }, 'portal-logout')
     if (limit) return limit
 
@@ -37,7 +42,11 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({ success: true })
   } catch (error) {
+    // The session is still valid on the server, so the client is told to retry.
     logError('[PORTAL] logout error:', error)
-    return NextResponse.json({ success: true })
+    return NextResponse.json(
+      { error: authMessages.logoutFailed || 'Logout failed. Please try again.' },
+      { status: 503 }
+    )
   }
 }

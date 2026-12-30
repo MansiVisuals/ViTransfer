@@ -1,13 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { safeParseBody } from '@/lib/validation'
 import { prisma } from '@/lib/db'
 import { handleApprovalNotification } from '@/lib/notifications'
 import { getAutoApproveProject, isSmtpConfigured } from '@/lib/settings'
 import { verifyProjectAccess } from '@/lib/project-access'
+import { getVerifiedRecipient } from '@/lib/recipients'
 import { rateLimit } from '@/lib/rate-limit'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { z } from 'zod'
 import { logError, logMessage } from '@/lib/logging'
-import { getCleanPreviewQueue } from '@/lib/queue'
+import { queueCleanPreview } from '@/lib/queue'
+import { everyVideoGroupApproved } from '@/lib/video-groups'
 
 export const runtime = 'nodejs'
 
@@ -38,7 +41,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
   try {
     const { id: projectId } = await params
-    const body = await request.json()
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data ?? {}
     const parsed = approveSchema.safeParse(body)
 
     if (!parsed.success) {
@@ -55,7 +60,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const project = await prisma.project.findUnique({
       where: { id: projectId },
       include: {
-        videos: true,
+        videos: {
+          where: { id: selectedVideoId },
+          select: { id: true, name: true, originalStoragePath: true },
+        },
       },
     })
 
@@ -64,7 +72,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     }
 
     // Verify project access using dual auth pattern (clients can approve via share link)
-    const accessCheck = await verifyProjectAccess(request, project.id, project.sharePassword, project.authMode, {
+    const accessCheck = await verifyProjectAccess(request, project.id, project.authMode, {
         requireVideoAccess: true,
       allowGuest: false,
       requiredAnyPermission: ['approve', 'comment'],
@@ -89,7 +97,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return NextResponse.json({ error: projectMessages.projectAlreadyApproved || 'Project already approved' }, { status: 400 })
     }
 
-    const selectedVideo = project.videos.find(v => v.id === selectedVideoId)
+    const selectedVideo = project.videos[0]
 
     if (!selectedVideo) {
       return NextResponse.json({ error: projectMessages.selectedVideoNotFound || 'Selected video not found' }, { status: 404 })
@@ -118,21 +126,12 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       }),
     ])
 
-    // Queue clean preview generation if project uses preview for approved playback AND watermarks enabled
-    if (project.usePreviewForApprovedPlayback && project.watermarkEnabled) {
-      try {
-        const cleanPreviewQueue = getCleanPreviewQueue()
-        await cleanPreviewQueue.add('generate-clean-preview', {
-          videoId: selectedVideoId,
-          projectId: project.id,
-          originalStoragePath: selectedVideo.originalStoragePath,
-          resolution: project.previewResolution
-        })
+    try {
+      if (await queueCleanPreview(project, selectedVideo)) {
         logMessage(`[APPROVAL] Queued clean preview generation for video ${selectedVideoId}`)
-      } catch (queueError) {
-        logError('[APPROVAL] Failed to queue clean preview job:', queueError)
-        // Don't fail the approval if queue fails
       }
+    } catch (queueError) {
+      logError('[APPROVAL] Failed to queue clean preview job:', queueError)
     }
 
     // Check if all UNIQUE videos have at least one approved version
@@ -141,17 +140,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       select: { id: true, approved: true, name: true },
     })
 
-    const videosByName = allVideos.reduce((acc: Record<string, any[]>, video) => {
-      if (!acc[video.name]) {
-        acc[video.name] = []
-      }
-      acc[video.name].push(video)
-      return acc
-    }, {})
-
-    const allApproved = Object.values(videosByName).every((versions: any[]) =>
-      versions.some(v => v.approved)
-    )
+    const allApproved = everyVideoGroupApproved(allVideos)
 
     const autoApprove = await getAutoApproveProject()
 
@@ -164,14 +153,11 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
           approvedVideoId: selectedVideoId, // Keep for backward compatibility
         },
       })
-
-      // NOTE: Approval notifications are always sent immediately (see email sending code below)
-      // They are NOT queued because approvals should notify clients right away
     }
 
     logMessage('[APPROVAL] Video approval complete, preparing notifications')
 
-    // Handle approval notifications (will queue and/or send immediately based on schedule)
+    // Approval notifications are sent immediately; the project's notification schedule does not apply
     try {
       const smtpConfigured = await isSmtpConfigured()
       logMessage(`[APPROVAL] SMTP configured: ${smtpConfigured}`)
@@ -199,15 +185,18 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
           }]
         }
 
-        const safeAuthorName = authorName || undefined
-        const safeAuthorEmail = authorEmail || undefined
+        // A client approval is attributed to the recipient its share token was
+        // issued to; without one only the stated name is kept, never an email.
+        const tokenRecipient = await getVerifiedRecipient(project.id, accessCheck.shareRecipientId)
+        const safeAuthorName = tokenRecipient?.name || authorName || undefined
+        const safeAuthorEmail = (accessCheck.isAdmin ? authorEmail : tokenRecipient?.email) || undefined
 
         await handleApprovalNotification({
           project: {
             id: project.id,
             title: project.title,
             slug: project.slug,
-            clientNotificationSchedule: project.clientNotificationSchedule,
+            watermarkEnabled: project.watermarkEnabled,
             photoOnlyShare: project.photoOnlyShare,
           },
           approvedVideos: approvedVideosList,

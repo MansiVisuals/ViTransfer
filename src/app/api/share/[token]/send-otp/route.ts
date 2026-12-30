@@ -6,14 +6,14 @@ import {
 
   generateOTP,
   verifyRecipientEmail,
-  checkOTPRateLimit,
+  consumeOTPRequestSlot,
   storeOTP,
   sendOTPEmail,
 
 } from '@/lib/otp'
 import { logSecurityEvent } from '@/lib/video-access'
 import { getClientIpAddress } from '@/lib/utils'
-import { rateLimit } from '@/lib/rate-limit'
+import { rateLimitByIp } from '@/lib/rate-limit'
 import { enqueueExternalNotification } from '@/lib/external-notifications/enqueueExternalNotification'
 import { isSmtpConfigured } from '@/lib/settings'
 import { getAppUrl } from '@/lib/url'
@@ -37,10 +37,10 @@ export async function POST(
 
     const { token } = await params
 
-    // Network-layer rate limit by IP (per-email/project limit only counts verified recipients)
-    const ipRateLimitResult = await rateLimit(request, {
+    // Per address; the per-recipient limit below is the strict one
+    const ipRateLimitResult = await rateLimitByIp(request, {
       windowMs: 15 * 60 * 1000,
-      maxRequests: 10,
+      maxRequests: 30,
       message: shareMessages.tooManyRequests || 'Too many requests. Please try again later.'
     }, 'share-send-otp-ip')
     if (ipRateLimitResult) return ipRateLimitResult
@@ -86,10 +86,11 @@ export async function POST(
         id: true,
         title: true,
         authMode: true,
+        status: true,
       },
     })
 
-    if (!project) {
+    if (!project || project.status === 'ARCHIVED') {
       return NextResponse.json(
   { error: shareMessages.accessDenied || 'Access denied' },
         { status: 403 }
@@ -103,8 +104,9 @@ export async function POST(
       )
     }
 
-    // SECURITY: Check rate limit BEFORE verifying recipient to prevent enumeration
-    const rateLimitCheck = await checkOTPRateLimit(email, project.id)
+    // SECURITY: The limit counts every request before the recipient check, so it
+    // cannot be used to tell a recipient from a stranger.
+    const rateLimitCheck = await consumeOTPRequestSlot(email, project.id)
     if (rateLimitCheck.limited) {
       // SECURITY: Return generic message to prevent enumeration via rate limit
       const ipAddress = getClientIpAddress(request)
@@ -135,8 +137,21 @@ export async function POST(
       )
     }
 
-    // SECURITY: Track start time for timing randomization to prevent recipient enumeration
+    // SECURITY: Both outcomes answer with the same body after the same randomized
+    // delay, so neither timing nor a delivery failure reveals whether the email is a recipient.
     const startTime = Date.now()
+    const responseDelay = crypto.randomInt(800, 2001)
+    const respondUniformly = async () => {
+      const elapsed = Date.now() - startTime
+      if (elapsed < responseDelay) {
+        await new Promise(resolve => setTimeout(resolve, responseDelay - elapsed))
+      }
+
+      return NextResponse.json({
+        success: true,
+        message: shareMessages.otpRequestSubmitted || 'If your email is registered for this project, you will receive a verification code shortly',
+      })
+    }
 
     // Verify email is a project recipient (after rate limit check)
     const isRecipient = await verifyRecipientEmail(email, project.id)
@@ -182,20 +197,8 @@ export async function POST(
         },
       }).catch(() => {})
 
-      // SECURITY: Add random delay to match timing of valid email path
-      const minDelay = 800
-      const maxDelay = 2000
-      const randomDelay = crypto.randomInt(minDelay, maxDelay + 1)
-      const elapsed = Date.now() - startTime
-      if (elapsed < randomDelay) {
-        await new Promise(resolve => setTimeout(resolve, randomDelay - elapsed))
-      }
-
       // Return success without actually sending OTP
-      return NextResponse.json({
-        success: true,
-        message: shareMessages.otpRequestSubmitted || 'If your email is registered for this project, you will receive a verification code shortly',
-      })
+      return respondUniformly()
     }
 
     const code = generateOTP()
@@ -227,34 +230,29 @@ export async function POST(
       }
     }
 
-    try {
-      const recipientLocale = await getRecipientLocale(email)
-      await sendOTPEmail(email, project.title, code, unsubscribeUrl, recipientLocale)
-    } catch (error) {
-      logError('Error sending OTP email:', error)
-      return NextResponse.json(
-        { error: shareMessages.failedToSendCode || 'Failed to send verification code. Please try again.' },
-        { status: 500 }
-      )
-    }
-
+    // Not awaited: delivery runs past the response so its duration and outcome stay invisible.
     const ipAddress = getClientIpAddress(request)
-    await logSecurityEvent({
-      type: 'OTP_SENT',
-      severity: 'INFO',
-      projectId: project.id,
-      ipAddress,
-      details: {
-        shareToken: token,
-        email,
-      },
-      wasBlocked: false,
-    })
+    void (async () => {
+      try {
+        const recipientLocale = await getRecipientLocale(email)
+        await sendOTPEmail(email, project.title, code, unsubscribeUrl, recipientLocale)
+        await logSecurityEvent({
+          type: 'OTP_SENT',
+          severity: 'INFO',
+          projectId: project.id,
+          ipAddress,
+          details: {
+            shareToken: token,
+            email,
+          },
+          wasBlocked: false,
+        })
+      } catch (error) {
+        logError('Error sending OTP email:', error)
+      }
+    })()
 
-    return NextResponse.json({
-      success: true,
-      message: shareMessages.otpRequestSubmitted || 'If your email is registered for this project, you will receive a verification code shortly',
-    })
+    return respondUniformly()
   } catch (error) {
     logError('Error sending OTP:', error)
     const locale = await getConfiguredLocale().catch(() => 'en')

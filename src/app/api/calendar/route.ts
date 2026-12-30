@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db'
 import { requireApiAdmin } from '@/lib/auth'
 import { rateLimit } from '@/lib/rate-limit'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
+import { logError } from '@/lib/logging'
 export const runtime = 'nodejs'
 
 export async function GET(request: NextRequest) {
@@ -11,7 +12,7 @@ export async function GET(request: NextRequest) {
   const calendarMessages = messages?.calendar || {}
 
   const authResult = await requireApiAdmin(request)
-  if (authResult instanceof Response) return NextResponse.json({ error: calendarMessages.notFound || 'Not found' }, { status: 404 })
+  if (authResult instanceof Response) return authResult
 
   const rateLimitResult = await rateLimit(request, {
     windowMs: 60 * 1000,
@@ -55,7 +56,8 @@ export async function GET(request: NextRequest) {
     })
 
     return NextResponse.json({ projects })
-  } catch {
+  } catch (error) {
+    logError('[CALENDAR] Failed to list projects:', error)
     return NextResponse.json({ error: calendarMessages.operationFailed || 'Operation failed' }, { status: 500 })
   }
 }

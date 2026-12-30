@@ -11,9 +11,11 @@ import {
   storeUploadMetadata,
   clearUploadMetadata,
   clearTUSFingerprint,
+  isStaleResumeError,
 } from '@/lib/tus-context'
 import { useS3MultipartUpload } from '@/hooks/useS3MultipartUpload'
 import { useStorageProvider } from '@/components/StorageConfigProvider'
+import { randomId } from '@/lib/random-id'
 
 export interface QueuedUpload {
   id: string
@@ -26,12 +28,6 @@ export interface QueuedUpload {
   progress: number
   uploadSpeed: number
   error: string | null
-
-  tusUpload: tus.Upload | null
-
-  createdAt: number
-  startedAt: number | null
-  completedAt: number | null
 }
 
 interface UseAssetUploadQueueOptions {
@@ -49,6 +45,7 @@ export function useAssetUploadQueue({
   const uploadRefsMap = useRef<Map<string, tus.Upload>>(new Map())
   const assetIdsMap = useRef<Map<string, string>>(new Map())
   const s3AbortKeysMap = useRef<Map<string, string>>(new Map())
+  const cancelledIds = useRef<Set<string>>(new Set())
   const queueRef = useRef(queue)
   const { startUpload: startS3Upload, abortUpload: abortS3Upload, pauseUpload: pauseS3Upload, resumeUpload: resumeS3Upload } = useS3MultipartUpload()
   const storageProvider = useStorageProvider()
@@ -58,7 +55,7 @@ export function useAssetUploadQueue({
   }, [queue])
 
   const addToQueue = useCallback((file: File, category: string): string => {
-    const uploadId = `upload-${crypto.randomUUID()}`
+    const uploadId = `upload-${randomId()}`
 
     const newUpload: QueuedUpload = {
       id: uploadId,
@@ -70,10 +67,6 @@ export function useAssetUploadQueue({
       progress: 0,
       uploadSpeed: 0,
       error: null,
-      tusUpload: null,
-      createdAt: Date.now(),
-      startedAt: null,
-      completedAt: null,
     }
 
     setQueue(prev => [...prev, newUpload])
@@ -81,11 +74,11 @@ export function useAssetUploadQueue({
     return uploadId
   }, [videoId])
 
-  useEffect(() => {
-    const hasActiveUploads = queue.some(u =>
-      u.status === 'uploading' || u.status === 'queued' || u.status === 'paused'
-    )
+  const hasActiveUploads = queue.some(u =>
+    u.status === 'uploading' || u.status === 'queued' || u.status === 'paused'
+  )
 
+  useEffect(() => {
     if (hasActiveUploads) {
       const handleBeforeUnload = (e: BeforeUnloadEvent) => {
         e.preventDefault()
@@ -99,7 +92,7 @@ export function useAssetUploadQueue({
         window.removeEventListener('beforeunload', handleBeforeUnload)
       }
     }
-  }, [queue])
+  }, [hasActiveUploads])
 
   const startUpload = useCallback(async (uploadId: string) => {
     const upload = queueRef.current.find(u => u.id === uploadId)
@@ -117,7 +110,7 @@ export function useAssetUploadQueue({
 
       setQueue(prev => prev.map(u =>
         u.id === uploadId
-          ? { ...u, status: 'uploading' as const, startedAt: Date.now(), error: null }
+          ? { ...u, status: 'uploading' as const, error: null }
           : u
       ))
 
@@ -138,6 +131,12 @@ export function useAssetUploadQueue({
         })
 
         assetId = response.assetId
+
+        if (cancelledIds.current.has(uploadId)) {
+          try { await apiDelete(`/api/videos/${videoId}/assets/${assetId}`) } catch {}
+          return
+        }
+
         assetIdsMap.current.set(uploadId, assetId)
         createdAssetRecord = true
 
@@ -145,6 +144,30 @@ export function useAssetUploadQueue({
           videoId,
           assetId,
           category: upload.category,
+        })
+      }
+
+      let lastLoaded = 0
+      let lastTime = Date.now()
+      const handleProgress = (bytesUploaded: number, bytesTotal: number) => {
+        const percentage = Math.round((bytesUploaded / bytesTotal) * 100)
+
+        const now = Date.now()
+        const timeDiff = (now - lastTime) / 1000
+        let speedMBps = 0
+        if (timeDiff > 0.5) {
+          speedMBps = ((bytesUploaded - lastLoaded) / timeDiff) / (1024 * 1024)
+          lastLoaded = bytesUploaded
+          lastTime = now
+        }
+
+        setQueue(prev => {
+          const current = prev.find(u => u.id === uploadId)
+          if (!current) return prev
+          // Keep last stable speed to avoid flicker between 0 and a value
+          const uploadSpeed = speedMBps > 0.05 ? Math.round(speedMBps * 10) / 10 : current.uploadSpeed
+          if (current.progress === percentage && current.uploadSpeed === uploadSpeed) return prev
+          return prev.map(u => u.id === uploadId ? { ...u, progress: percentage, uploadSpeed } : u)
         })
       }
 
@@ -158,16 +181,11 @@ export function useAssetUploadQueue({
           upload.file,
           { assetId },
           {
-            onProgress: (bytesUploaded, bytesTotal) => {
-              const percentage = Math.round((bytesUploaded / bytesTotal) * 100)
-              setQueue(prev => prev.map(u =>
-                u.id === uploadId ? { ...u, progress: percentage } : u
-              ))
-            },
+            onProgress: handleProgress,
             onSuccess: () => {
               setQueue(prev => prev.map(u =>
                 u.id === uploadId
-                  ? { ...u, status: 'completed' as const, progress: 100, completedAt: Date.now() }
+                  ? { ...u, status: 'completed' as const, progress: 100 }
                   : u
               ))
               s3AbortKeysMap.current.delete(uploadId)
@@ -177,13 +195,18 @@ export function useAssetUploadQueue({
               onUploadComplete?.()
             },
             onError: async (err) => {
+              let errorMessage = err.message
               const currentAssetId = assetIdsMap.current.get(uploadId)
-              if (currentAssetId && createdAssetRecord) {
+              if (canResumeExisting && isStaleResumeError(null, err.message)) {
+                clearUploadMetadata(upload.file)
+                clearTUSFingerprint(upload.file)
+                errorMessage = 'Upload session expired. Please restart the upload.'
+              } else if (currentAssetId && createdAssetRecord) {
                 try { await apiDelete(`/api/videos/${videoId}/assets/${currentAssetId}`) } catch {}
                 clearUploadMetadata(upload.file)
               }
               setQueue(prev => prev.map(u =>
-                u.id === uploadId ? { ...u, status: 'error' as const, error: err.message } : u
+                u.id === uploadId ? { ...u, status: 'error' as const, error: errorMessage } : u
               ))
               s3AbortKeysMap.current.delete(uploadId)
               assetIdsMap.current.delete(uploadId)
@@ -193,9 +216,6 @@ export function useAssetUploadQueue({
         )
       } else {
         // ── TUS resumable upload ─────────────────────────────────────────────
-        const startTime = Date.now()
-        let lastLoaded = 0
-        let lastTime = startTime
         const tusRef: { current: tus.Upload | null } = { current: null }
 
       const tusUpload = new tus.Upload(upload.file, {
@@ -213,42 +233,14 @@ export function useAssetUploadQueue({
         onAfterResponse: createTusAfterResponseHandler(tusRef),
         onShouldRetry: createTusShouldRetryHandler(tusRef),
 
-        onProgress: (bytesUploaded, bytesTotal) => {
-          const percentage = Math.round((bytesUploaded / bytesTotal) * 100)
-
-          // Calculate upload speed
-          const now = Date.now()
-          const timeDiff = (now - lastTime) / 1000
-          const bytesDiff = bytesUploaded - lastLoaded
-
-          let speedMBps = 0
-          if (timeDiff > 0.5) {
-            speedMBps = (bytesDiff / timeDiff) / (1024 * 1024)
-            lastLoaded = bytesUploaded
-            lastTime = now
-          }
-
-          setQueue(prev => prev.map(u =>
-            u.id === uploadId
-              ? {
-                  ...u,
-                  progress: percentage,
-                  // Keep last stable speed to avoid flicker between 0 and a value
-                  uploadSpeed:
-                    speedMBps > 0.05
-                      ? Math.round(speedMBps * 10) / 10
-                      : u.uploadSpeed
-                }
-              : u
-          ))
-        },
+        onProgress: handleProgress,
 
         onSuccess: () => {
           resetTusAuthRetry(tusRef.current)
 
           setQueue(prev => prev.map(u =>
             u.id === uploadId
-              ? { ...u, status: 'completed' as const, progress: 100, completedAt: Date.now() }
+              ? { ...u, status: 'completed' as const, progress: 100 }
               : u
           ))
 
@@ -270,12 +262,14 @@ export function useAssetUploadQueue({
         onError: async (error) => {
           let errorMessage = getTusUploadErrorMessage(error)
 
-          const statusCode = (error as any)?.originalResponse?.getStatus?.()
+          const originalResponse = (error as any)?.originalResponse
+          const statusCode = originalResponse?.getStatus?.()
+          const errorText = `${(error as any)?.message || ''}\n${originalResponse?.getBody?.() || ''}`
 
           const currentAssetId = assetIdsMap.current.get(uploadId)
           if (currentAssetId) {
             // If resume session is gone, clear local resume data and keep the DB record (user can retry fresh)
-            if (canResumeExisting && (statusCode === 404 || statusCode === 410)) {
+            if (canResumeExisting && isStaleResumeError(statusCode, errorText)) {
               clearUploadMetadata(upload.file)
               clearTUSFingerprint(upload.file)
               errorMessage = 'Upload session expired. Please restart the upload.'
@@ -321,6 +315,8 @@ export function useAssetUploadQueue({
         clearTUSFingerprint(upload.file)
       }
 
+      if (cancelledIds.current.has(uploadId)) return
+
       uploadRefsMap.current.set(uploadId, tusUpload)
       tusUpload.start()
       } // end TUS else block
@@ -335,11 +331,12 @@ export function useAssetUploadQueue({
   }, [videoId, onUploadComplete, storageProvider, startS3Upload])
 
   useEffect(() => {
-    const currentUploading = queue.filter(u => u.status === 'uploading').length
+    // A paused upload keeps its slot, so resuming it never exceeds the limit
+    const slotsInUse = queue.filter(u => u.status === 'uploading' || u.status === 'paused').length
     const queuedUploads = queue.filter(u => u.status === 'queued')
 
-    if (currentUploading < maxConcurrent && queuedUploads.length > 0) {
-      const slotsAvailable = maxConcurrent - currentUploading
+    if (slotsInUse < maxConcurrent && queuedUploads.length > 0) {
+      const slotsAvailable = maxConcurrent - slotsInUse
       const uploadsToStart = queuedUploads.slice(0, slotsAvailable)
 
       uploadsToStart.forEach(upload => {
@@ -389,6 +386,8 @@ export function useAssetUploadQueue({
   }, [storageProvider, resumeS3Upload])
 
   const cancelUpload = useCallback(async (uploadId: string) => {
+    cancelledIds.current.add(uploadId)
+
     if (storageProvider === 's3') {
       const s3Key = s3AbortKeysMap.current.get(uploadId)
       if (s3Key) {
@@ -453,8 +452,8 @@ export function useAssetUploadQueue({
   return {
     queue,
     stats,
+    hasActiveUploads,
     addToQueue,
-    startUpload,
     pauseUpload,
     resumeUpload,
     cancelUpload,

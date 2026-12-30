@@ -35,6 +35,10 @@ export async function invalidateSecuritySettingsCache(): Promise<void> {
   await redis.del('app:security_settings')
 }
 
+export function invalidateSmtpConfiguredCache(): void {
+  cachedSmtpConfigured.expiresAt = 0
+}
+
 /**
  * Check if SMTP is configured
  */
@@ -205,12 +209,6 @@ export async function getAdminSessionTimeoutSeconds(): Promise<number> {
 }
 
 /**
- * Check if HTTPS enforcement is enabled
- *
- * Priority: Environment variable (HTTPS_ENABLED) > Database setting > Default (true)
- * IMPORTANT: Environment variable ALWAYS takes precedence (escape hatch for localhost).
- */
-/**
  * Initialize security settings from environment variables on container startup
  */
 export async function initializeSecuritySettings() {
@@ -243,6 +241,12 @@ export async function getMaxAuthAttempts(): Promise<number> {
   }
 }
 
+/**
+ * Check if HTTPS enforcement is enabled
+ *
+ * Priority: Environment variable (HTTPS_ENABLED) > Database setting > Default (true)
+ * IMPORTANT: Environment variable ALWAYS takes precedence (escape hatch for localhost).
+ */
 export async function isHttpsEnabled(): Promise<boolean> {
   const envOverride = getHttpsEnvironmentOverride()
   if (envOverride !== null) {
@@ -312,8 +316,9 @@ export async function getRateLimitSettings(): Promise<{
  * Download tokens deliberately outlive the client session: a bulk download of
  * large originals runs far longer than the 15-minute default, and every token
  * minted up front would otherwise expire before the browser reaches it.
- * Tokens stay bound to the requester IP + User-Agent, so the lifetime is what
- * gets relaxed here, not the binding.
+ * ZIP and client-upload links stay bound to the requester IP + User-Agent and
+ * are limited to maxUses; a single video or asset link is a bearer token
+ * limited by ttlSeconds only.
  */
 export async function getDownloadLinkSettings(): Promise<{ ttlSeconds: number; maxUses: number }> {
   const now = Date.now()

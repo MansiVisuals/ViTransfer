@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { prisma } from '@/lib/db'
 import { requireApiAdmin } from '@/lib/auth'
 import { rateLimit } from '@/lib/rate-limit'
 import { enqueueExternalNotification } from '@/lib/external-notifications/enqueueExternalNotification'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
+import { safeParseBodyTolerant } from '@/lib/validation'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -31,7 +33,17 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
   const { id } = await context.params
 
   try {
-    const body = await request.json().catch(() => ({}))
+    const destination = await prisma.notificationDestination.findUnique({
+      where: { id },
+      select: { id: true },
+    })
+    if (!destination) {
+      return NextResponse.json({ error: notificationsMessages.notificationDestinationNotFound || 'Notification destination not found' }, { status: 404 })
+    }
+
+    const parsedBody = await safeParseBodyTolerant(request)
+    if (!parsedBody.success) return parsedBody.response
+    const body = parsedBody.data
 
   const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim() : (notificationsMessages.testNotificationTitle || 'ViTransfer Test Notification')
     const message =

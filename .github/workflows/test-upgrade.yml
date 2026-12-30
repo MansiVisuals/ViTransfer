@@ -39,14 +39,17 @@ jobs:
 
       - name: Determine versions for upgrade test
         id: versions
+        env:
+          INPUT_FROM_VERSION: ${{ github.event.inputs.from_version }}
+          INPUT_TO_VERSION: ${{ github.event.inputs.to_version }}
         run: |
           # Read current version from VERSION file
           CURRENT_VERSION=$(cat VERSION | tr -d '\n\r')
           echo "Current version: $CURRENT_VERSION"
           
           # Determine FROM version
-          if [[ -n "${{ github.event.inputs.from_version }}" ]]; then
-            FROM_VERSION="${{ github.event.inputs.from_version }}"
+          if [[ -n "$INPUT_FROM_VERSION" ]]; then
+            FROM_VERSION="$INPUT_FROM_VERSION"
             echo "Using manually specified from_version: $FROM_VERSION"
           else
             # Auto-detect: Use previous minor version
@@ -71,8 +74,15 @@ jobs:
           fi
           
           # Determine TO version
-          TO_VERSION="${{ github.event.inputs.to_version || 'latest' }}"
+          TO_VERSION="${INPUT_TO_VERSION:-latest}"
           echo "Upgrade to_version: $TO_VERSION"
+
+          for tag in "$FROM_VERSION" "$TO_VERSION"; do
+            if [[ ! "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+              echo "Invalid version tag" >&2
+              exit 1
+            fi
+          done
           
           # Export for later steps
           echo "from_version=$FROM_VERSION" >> $GITHUB_OUTPUT

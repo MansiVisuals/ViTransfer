@@ -36,8 +36,8 @@ if [ "$RUNNING_UID" = "$PUID" ] && [ "$RUNNING_GID" = "$PGID" ]; then
     echo "     (Detected docker-compose 'user:' directive or matching PUID/PGID)"
     echo ""
 
-    # Fix ownership of app files if needed (from build-time UID 911)
-    if [ "$RUNNING_UID" != "911" ]; then
+    # Fix ownership of app files (from build-time UID 911). Only root can change it.
+    if [ "$RUNNING_UID" = "0" ]; then
         echo "[SETUP] Fixing ownership of app files..."
         # Only fix files still owned by build-time user (911)
         # Don't touch mounted volumes!
@@ -55,13 +55,6 @@ if [ "$RUNNING_UID" = "$PUID" ] && [ "$RUNNING_GID" = "$PGID" ]; then
 elif [ "$RUNNING_UID" != "0" ]; then
     echo "[OK] Running as non-root user UID:$RUNNING_UID GID:$RUNNING_GID"
     echo "     (Container already secured, using current user)"
-    echo ""
-
-    # Fix ownership if possible (may fail without root, that's ok)
-    echo "[SETUP] Attempting to fix app file ownership..."
-    find /app -maxdepth 2 \( -name '.next' -o -name 'public' -o -name 'src' \) -user 911 \
-        -exec chown -R $RUNNING_UID:$RUNNING_GID {} + 2>/dev/null || true
-    echo "[OK] Ownership fix attempted (errors ignored)"
     echo ""
 
     SKIP_SU_EXEC=true
@@ -98,7 +91,12 @@ else
         # Restore home directory
         usermod -d "${USERHOME}" app 2>/dev/null || true
 
-        echo "[OK] User permissions updated"
+        if [ "$(id -u app 2>/dev/null)" = "$PUID" ] && [ "$(id -g app 2>/dev/null)" = "$PGID" ]; then
+            echo "[OK] User permissions updated"
+        else
+            echo "[WARN] Could not remap the app user to UID:$PUID GID:$PGID"
+            echo "       Continuing as UID:$(id -u app 2>/dev/null) GID:$(id -g app 2>/dev/null)"
+        fi
     else
         echo "[OK] User permissions already correct"
     fi
@@ -118,6 +116,15 @@ else
     SKIP_SU_EXEC=false
 fi
 
+# Run a command as the user the application runs as
+run_as_app() {
+    if [ "$SKIP_SU_EXEC" = "true" ]; then
+        "$@"
+    else
+        su-exec app "$@"
+    fi
+}
+
 # ========================================
 # SERVICE READINESS CHECKS
 # ========================================
@@ -130,7 +137,7 @@ wait_for_postgres() {
     attempt=0
 
     while [ $attempt -lt $max_attempts ]; do
-        if node -e "
+        if run_as_app node -e "
             const { PrismaClient } = require('@prisma/client');
             const prisma = new PrismaClient();
             prisma.\$connect()
@@ -158,7 +165,7 @@ wait_for_redis() {
     attempt=0
 
     while [ $attempt -lt $max_attempts ]; do
-        if node -e "
+        if run_as_app node -e "
             const Redis = require('ioredis');
             const redis = new Redis({
                 host: process.env.REDIS_HOST || 'redis',
@@ -199,7 +206,7 @@ wait_for_app() {
     echo "  Checking: http://${APP_HOST}:${APP_PORT}/api/health"
 
     while [ $attempt -lt $max_attempts ]; do
-        if curl -s -f http://${APP_HOST}:${APP_PORT}/api/health > /dev/null 2>&1; then
+        if run_as_app curl -s -f http://${APP_HOST}:${APP_PORT}/api/health > /dev/null 2>&1; then
             echo "[OK] Application is ready!"
             return 0
         fi
@@ -234,7 +241,7 @@ if [ "$1" = "npm" ] && [ "$2" = "start" ]; then
     # - On first run: Creates all tables from scratch (initial_schema migration)
     # - On updates: Applies only new migrations (e.g., when upgrading to v1.1, v1.2, etc.)
     # - Idempotent: Safe to run multiple times, only applies pending migrations
-    if npx prisma migrate deploy; then
+    if run_as_app npx prisma migrate deploy; then
         echo "[OK] Database migrations completed"
     else
         echo "[ERROR] Database migration failed"
@@ -245,7 +252,7 @@ if [ "$1" = "npm" ] && [ "$2" = "start" ]; then
     echo "[INIT] Database setup complete"
     echo "      Admin initialization will run automatically via instrumentation.ts"
     echo ""
-elif [[ "$@" == *"npm run worker"* ]] || [[ "$@" == *"worker"* ]]; then
+elif [[ "$*" == *"worker"* ]]; then
     echo "[SETUP] Worker initialization..."
     echo ""
 

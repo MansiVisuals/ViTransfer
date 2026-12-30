@@ -12,7 +12,7 @@ export async function revokeToken(token: string, expiresIn: number): Promise<voi
 
   // Value is timestamp of revocation for audit purposes
   if (!Number.isFinite(expiresIn) || expiresIn <= 0) {
-    logWarn('[AUTH] Skipping token revocation due to invalid TTL', { expiresIn, key })
+    logWarn('[AUTH] Skipping token revocation due to invalid TTL', { expiresIn })
     return
   }
 

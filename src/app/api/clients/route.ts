@@ -96,24 +96,23 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: clientsMessages.companyNameRequired || 'Company name is required' }, { status: 400 })
     }
 
-    // Check for duplicate
-    const existing = await prisma.clientCompany.findUnique({
-      where: { name: trimmedName }
-    })
+    // The unique index on `name` decides duplicates, so concurrent creates cannot both pass a pre-check
+    try {
+      const company = await prisma.clientCompany.create({
+        data: { name: trimmedName },
+        include: {
+          contacts: true,
+          _count: { select: { projects: true } }
+        }
+      })
 
-    if (existing) {
-      return NextResponse.json({ error: clientsMessages.companyNameAlreadyExists || 'A company with this name already exists' }, { status: 409 })
-    }
-
-    const company = await prisma.clientCompany.create({
-      data: { name: trimmedName },
-      include: {
-        contacts: true,
-        _count: { select: { projects: true } }
+      return NextResponse.json({ company }, { status: 201 })
+    } catch (e: any) {
+      if (e?.code === 'P2002') {
+        return NextResponse.json({ error: clientsMessages.companyNameAlreadyExists || 'A company with this name already exists' }, { status: 409 })
       }
-    })
-
-    return NextResponse.json({ company }, { status: 201 })
+      throw e
+    }
   } catch (error) {
     logError('Failed to create client company:', error)
     return NextResponse.json({ error: clientsMessages.failedToCreateClientCompany || 'Failed to create client company' }, { status: 500 })

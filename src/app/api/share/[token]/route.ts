@@ -4,11 +4,12 @@ import { isSmtpConfigured, getRateLimitSettings, getShareTokenTtlSeconds } from 
 import { getCurrentUserFromRequest, getShareContext, signShareToken, parseBearerToken } from '@/lib/auth'
 import { getPrimaryRecipient, getProjectRecipients } from '@/lib/recipients'
 import { verifyProjectAccess, fetchProjectWithVideos, getShareContents } from '@/lib/project-access'
-import { rateLimit } from '@/lib/rate-limit'
+import { rateLimitByIp } from '@/lib/rate-limit'
 import { trackSharePageAccess, readAnalyticsConsent } from '@/lib/share-access-tracking'
 import { getRedis } from '@/lib/redis'
 import { getClientIpAddress } from '@/lib/utils'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
+import { logError } from '@/lib/logging'
 export const runtime = 'nodejs'
 
 
@@ -28,31 +29,43 @@ export async function GET(
     const { shareSessionRateLimit } = await getRateLimitSettings()
     const shareTtlSeconds = await getShareTokenTtlSeconds()
 
-    const rateLimitResult = await rateLimit(request, {
+    const rateLimitResult = await rateLimitByIp(request, {
       windowMs: 15 * 60 * 1000,
       maxRequests: shareSessionRateLimit || 300,
       message: shareMessages?.tooManyRequestsGeneric || 'Too many requests. Please try again later.'
     }, `share-access:${token}`)
     if (rateLimitResult) return rateLimitResult
 
+    // Not keyed on the slug, so trying many slugs draws on one budget.
+    const anySlugRateLimitResult = await rateLimitByIp(request, {
+      windowMs: 15 * 60 * 1000,
+      maxRequests: (shareSessionRateLimit || 300) * 5,
+      message: shareMessages?.tooManyRequestsGeneric || 'Too many requests. Please try again later.'
+    }, 'share-access-ip')
+    if (anySlugRateLimitResult) return anySlugRateLimitResult
+
     const projectMeta = await prisma.project.findUnique({
       where: { slug: token },
       select: {
         id: true,
+        status: true,
         guestMode: true,
         guestLatestOnly: true,
         guestShowPhotos: true,
         photoOnlyShare: true,
-        sharePassword: true,
         authMode: true,
       },
     })
 
-    if (!projectMeta) {
-      // SECURITY: Return same response shape as auth-required projects
-      // to prevent project enumeration via status code differences
+    // SECURITY: A slug that does not exist, or whose project is archived, gets the
+    // same response as a password-protected project.
+    if (
+      !projectMeta ||
+      (projectMeta.status === 'ARCHIVED' && (await getCurrentUserFromRequest(request))?.role !== 'ADMIN')
+    ) {
       return NextResponse.json({
         error: shareMessages?.authenticationRequired || 'Authentication required',
+        requiresPassword: true,
         authMode: 'PASSWORD',
         guestMode: false,
       }, { status: 401 })
@@ -81,25 +94,14 @@ export async function GET(
       }
     }
 
-    const project = await fetchProjectWithVideos(
-      token,
-      isGuest,
-      projectMeta.guestLatestOnly || false,
-      projectMeta.id
-    )
-
-    if (!project) {
-      return NextResponse.json({ error: shareMessages?.accessDenied || 'Access denied' }, { status: 403 })
-    }
-
-    const accessCheck = await verifyProjectAccess(request, projectMeta.id, projectMeta.sharePassword, projectMeta.authMode)
+    const accessCheck = await verifyProjectAccess(request, projectMeta.id, projectMeta.authMode, { shareContext })
 
     if (!accessCheck.authorized) {
       return NextResponse.json({
         error: shareMessages?.authenticationRequired || 'Authentication required',
         requiresPassword: true,
-        authMode: project.authMode || 'PASSWORD',
-        guestMode: project.guestMode || false
+        authMode: projectMeta.authMode || 'PASSWORD',
+        guestMode: projectMeta.guestMode || false
       }, { status: 401 })
     }
 
@@ -143,6 +145,17 @@ export async function GET(
       }, { status: 401 })
     }
 
+    const project = await fetchProjectWithVideos(
+      token,
+      isGuest,
+      projectMeta.guestLatestOnly || false,
+      projectMeta.id
+    )
+
+    if (!project) {
+      return NextResponse.json({ error: shareMessages?.accessDenied || 'Access denied' }, { status: 403 })
+    }
+
     // Photo-only delivery: the share link never carries videos, whoever opens it
     const sharedVideos = projectMeta.photoOnlyShare ? [] : project.videos
 
@@ -161,12 +174,12 @@ export async function GET(
       status: video.status,
       approved: video.approved,
       approvedAt: video.approvedAt,
-      thumbnailPath: video.thumbnailPath,
+      hasThumbnail: !!video.thumbnailPath,
       createdAt: video.createdAt,
       hasAssets: (video._count?.assets ?? 0) > 0,
-      // Explicitly omit: projectId, originalStoragePath, preview720Path, preview1080Path,
-      // cleanPreview720Path, cleanPreview1080Path, processingError, processingProgress,
-      // uploadProgress
+      // Explicitly omit: projectId, originalStoragePath, thumbnailPath, preview720Path,
+      // preview1080Path, cleanPreview720Path, cleanPreview1080Path, processingError,
+      // processingProgress, uploadProgress
       streamUrl720p: '',
       streamUrl1080p: '',
       downloadUrl: null,
@@ -218,8 +231,11 @@ export async function GET(
       getShareContents(project.id, projectMeta.photoOnlyShare, !isGuest || project.guestShowPhotos),
     ])
 
+    // Recipient the share token was issued to (OTP or portal login)
+    const authenticatedRecipientId = shareContext?.recipientId || null
+
     let allRecipients: Array<{id: string, name: string | null, email: string | null}> = []
-    // Include recipients for all authenticated users (guest mode is the only restriction)
+    // Names for the comment author list. A viewer gets no email but their own.
     if (!isGuest) {
       const recipients = await getProjectRecipients(project.id)
       allRecipients = recipients
@@ -227,7 +243,7 @@ export async function GET(
         .map(r => ({
           id: r.id!,
           name: r.name,
-          email: r.email
+          email: isAdmin || r.id === authenticatedRecipientId ? r.email : null
         }))
     }
 
@@ -245,7 +261,7 @@ export async function GET(
       streamUrl1080p: video.streamUrl1080p,
       downloadUrl: video.downloadUrl,
       thumbnailUrl: video.thumbnailUrl,
-      thumbnailPath: video.thumbnailPath,
+      hasThumbnail: video.hasThumbnail,
     })) : videosSanitizedBase
 
     const sanitizedVideosByName = isGuest ? Object.keys(sortedVideosByName).reduce((acc: any, name: string) => {
@@ -263,13 +279,10 @@ export async function GET(
         streamUrl1080p: video.streamUrl1080p,
         downloadUrl: video.downloadUrl,
         thumbnailUrl: video.thumbnailUrl,
-        thumbnailPath: video.thumbnailPath,
+        hasThumbnail: video.hasThumbnail,
       }))
       return acc
     }, {}) : sortedVideosByName
-
-    // Extract authenticated recipient ID from share token (for OTP-authenticated users)
-    const authenticatedRecipientId = shareContext?.recipientId || null
 
     const projectData = {
       // Guests need the project id only when photo albums are visible to them
@@ -286,7 +299,6 @@ export async function GET(
 
       ...(isGuest ? {} : {
         clientName: project.companyName || primaryRecipient?.name || 'Client',
-        clientEmail: primaryRecipient?.email || null,
         companyName: project.companyName || null,
         recipients: allRecipients,
         authenticatedRecipientId,
@@ -333,7 +345,7 @@ export async function GET(
 
     const responseBody: any = projectData
 
-    // If no share token present, issue a short-lived viewer token (view-only) for this project
+    // If no share token present, issue a short-lived token for this project
     if (!shareContext && !isAdmin) {
       // CRITICAL: For NONE authMode, use deterministic sessionId based on IP
       // This must match the sessionId used in SharePageAccess tracking
@@ -357,6 +369,7 @@ export async function GET(
 
     return NextResponse.json(responseBody)
   } catch (error) {
+    logError('Error loading share project:', error)
     return NextResponse.json({
       error: (await loadLocaleMessages(await getConfiguredLocale().catch(() => 'en')).catch(() => null))?.share?.unableToProcessRequest || 'Unable to process request'
     }, { status: 500 })

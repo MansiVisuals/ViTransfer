@@ -35,6 +35,14 @@ interface PhotoAlbumsBlockProps {
 
 const PHOTO_ACCEPT = ALLOWED_PHOTO_TYPES.extensions.join(',')
 const PHOTO_PAGE_SIZE = 10
+const THUMBNAIL_POLL_INTERVAL_MS = 4000
+// Polling stops after this many polls in a row that bring no new thumbnail (5 minutes)
+const MAX_IDLE_THUMBNAIL_POLLS = 75
+// Uploads finishing close together share one list refresh
+const UPLOAD_REFRESH_DELAY_MS = 1000
+
+// fileType is rewritten to "INVALID - ..." when processing rejects a photo
+type AlbumPhoto = GalleryPhoto & { fileType?: string }
 
 function isPhotoFile(file: File): boolean {
   const name = file.name.toLowerCase()
@@ -49,7 +57,7 @@ export default function PhotoAlbumsBlock({ projectId, sortMode = 'date', onCount
   const [loading, setLoading] = useState(true)
   const [selectedAlbum, setSelectedAlbum] = useState<Album | null>(null)
 
-  const [photos, setPhotos] = useState<GalleryPhoto[]>([])
+  const [photos, setPhotos] = useState<AlbumPhoto[]>([])
   const [photoPage, setPhotoPage] = useState(0)
   const [totalPhotos, setTotalPhotos] = useState(0)
   const [contentToken, setContentToken] = useState<string | null>(null)
@@ -66,6 +74,12 @@ export default function PhotoAlbumsBlock({ projectId, sortMode = 'date', onCount
 
   const fileInputRef = useRef<HTMLInputElement>(null)
   const dragCounterRef = useRef(0)
+  // Only the latest photo request may write to state
+  const photosRequestRef = useRef(0)
+  const photosInFlightRef = useRef(false)
+  const viewRef = useRef<{ albumId: string | null; page: number }>({ albumId: null, page: 0 })
+  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const refreshQueuedRef = useRef(false)
   // Album deep-link (?album=...) captured before any URL syncing happens
   const pendingAlbumRef = useRef<string | null>(
     typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('album') : null
@@ -86,12 +100,15 @@ export default function PhotoAlbumsBlock({ projectId, sortMode = 'date', onCount
   }, [projectId])
 
   const fetchPhotos = useCallback(async (albumId: string, page: number) => {
+    const requestId = ++photosRequestRef.current
+    photosInFlightRef.current = true
     try {
       const res = await apiFetch(
         `/api/projects/${projectId}/photo-albums/${albumId}/photos?offset=${page * PHOTO_PAGE_SIZE}&limit=${PHOTO_PAGE_SIZE}`
       )
       if (res.ok) {
         const data = await res.json()
+        if (requestId !== photosRequestRef.current) return
         setPhotos(data.photos || [])
         setTotalPhotos(data.total || 0)
         setContentToken(data.contentToken || null)
@@ -99,7 +116,10 @@ export default function PhotoAlbumsBlock({ projectId, sortMode = 'date', onCount
     } catch (error) {
       logError('Error fetching photos:', error)
     } finally {
-      setPhotosLoading(false)
+      if (requestId === photosRequestRef.current) {
+        photosInFlightRef.current = false
+        setPhotosLoading(false)
+      }
     }
   }, [projectId])
 
@@ -135,6 +155,8 @@ export default function PhotoAlbumsBlock({ projectId, sortMode = 'date', onCount
       setPhotosLoading(true)
       fetchPhotos(selectedAlbum.id, photoPage)
     } else {
+      photosRequestRef.current += 1
+      photosInFlightRef.current = false
       setPhotos([])
       setTotalPhotos(0)
       setContentToken(null)
@@ -149,17 +171,61 @@ export default function PhotoAlbumsBlock({ projectId, sortMode = 'date', onCount
     if (pageCount > 0 && photoPage >= pageCount) setPhotoPage(pageCount - 1)
   }, [photoPage, pageCount])
 
+  const selectedAlbumId = selectedAlbum?.id ?? null
+  const pendingThumbnailKey = photos
+    .filter(p => !p.hasThumbnail && !p.fileType?.startsWith('INVALID'))
+    .map(p => p.id)
+    .join(',')
+
   // Poll while thumbnails on this page are still being generated
   useEffect(() => {
-    if (!selectedAlbum || !photos.some(p => !p.hasThumbnail)) return
-    const interval = setInterval(() => fetchPhotos(selectedAlbum.id, photoPage), 4000)
+    if (!selectedAlbumId || !pendingThumbnailKey) return
+    let idlePolls = 0
+    const interval = setInterval(() => {
+      if (photosInFlightRef.current) return
+      idlePolls += 1
+      if (idlePolls >= MAX_IDLE_THUMBNAIL_POLLS) clearInterval(interval)
+      fetchPhotos(selectedAlbumId, photoPage)
+    }, THUMBNAIL_POLL_INTERVAL_MS)
     return () => clearInterval(interval)
-  }, [selectedAlbum, photos, photoPage, fetchPhotos])
+  }, [selectedAlbumId, pendingThumbnailKey, photoPage, fetchPhotos])
+
+  useEffect(() => {
+    viewRef.current = { albumId: selectedAlbumId, page: photoPage }
+  }, [selectedAlbumId, photoPage])
+
+  useEffect(() => {
+    return () => {
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current)
+      refreshTimerRef.current = null
+      refreshQueuedRef.current = false
+    }
+  }, [])
+
+  // Refreshes the album and page open at that moment, not the ones open when the upload started
+  const refreshAfterUpload = useCallback(() => {
+    const { albumId, page } = viewRef.current
+    if (albumId) fetchPhotos(albumId, page)
+    fetchAlbums()
+  }, [fetchPhotos, fetchAlbums])
 
   const handleUploadComplete = useCallback(() => {
-    if (selectedAlbum) fetchPhotos(selectedAlbum.id, photoPage)
-    fetchAlbums()
-  }, [selectedAlbum, photoPage, fetchPhotos, fetchAlbums])
+    if (refreshTimerRef.current) {
+      refreshQueuedRef.current = true
+      return
+    }
+    refreshAfterUpload()
+    const tick = () => {
+      if (refreshQueuedRef.current) {
+        refreshQueuedRef.current = false
+        refreshAfterUpload()
+        refreshTimerRef.current = setTimeout(tick, UPLOAD_REFRESH_DELAY_MS)
+      } else {
+        refreshTimerRef.current = null
+      }
+    }
+    refreshTimerRef.current = setTimeout(tick, UPLOAD_REFRESH_DELAY_MS)
+  }, [refreshAfterUpload])
 
   const uploadQueue = usePhotoUploadQueue({
     projectId,
@@ -353,7 +419,7 @@ export default function PhotoAlbumsBlock({ projectId, sortMode = 'date', onCount
     )
   }
 
-  const activeUploads = uploadQueue.queue.filter(u => u.status !== 'completed')
+  const activeUploads = uploadQueue.queue
 
   const uploadRows = activeUploads.length > 0 ? (
     <div className="space-y-1.5">

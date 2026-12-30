@@ -6,7 +6,6 @@ import {
   getLocalizedPlaceholdersForType,
   TEMPLATE_METADATA,
 } from '@/lib/email-template-system'
-import { prisma } from '@/lib/db'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
 
@@ -19,8 +18,8 @@ export const dynamic = 'force-dynamic'
  * List all email templates with their current customization status
  */
 export async function GET(request: NextRequest) {
-  const configuredLocale = await getConfiguredLocale().catch(() => 'en')
-  const messages = await loadLocaleMessages(configuredLocale).catch(() => null)
+  const locale = await getConfiguredLocale().catch(() => 'en')
+  const messages = await loadLocaleMessages(locale).catch(() => null)
   const templateMessages = messages?.settings?.emailTemplates || {}
 
   const authResult = await requireApiAdmin(request)
@@ -37,10 +36,6 @@ export async function GET(request: NextRequest) {
   if (rateLimitResult) return rateLimitResult
 
   try {
-    // Get the configured language for localized template display
-    const settings = await prisma.settings.findFirst({ select: { language: true } })
-    const locale = settings?.language || 'en'
-
     const templates = await getAllTemplates(locale)
 
     // Include localized placeholder definitions for each template

@@ -77,7 +77,7 @@ export async function trackSharePageAccess(params: {
       .replace('{projectTitle}', project?.title || notificationsText?.unknownProject || 'Unknown Project'),
     body: await (async () => {
       const shareUrl = project?.slug ? await generateShareUrl(project.slug, request).catch(() => '') : ''
-      const baseUrl = await getAppUrl(request).catch(() => '')
+      const baseUrl = shareUrl ? '' : await getAppUrl(request).catch(() => '')
       const person = email || notificationsText?.someone || 'Someone'
       const projectTitle = project?.title || notificationsText?.unknownProject || 'Unknown Project'
 

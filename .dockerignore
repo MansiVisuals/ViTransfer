@@ -13,10 +13,6 @@ yarn-error.log*
 .env
 .env.*
 !.env.example
-.env.local
-.env.development
-.env.test
-.env.production
 
 # Build output (rebuilt during Docker build)
 .next
@@ -81,12 +77,11 @@ docker-compose*.yml
 .travis.yml
 .circleci
 
-# Documentation (keep production docs)
+# Documentation
 CHANGELOG.md
 CONTRIBUTING.md
 docs/
 *.md
-!README.PRODUCTION.md
 
 # Security audit reports and development notes (never include in Docker)
 SECURITY_FIXES_*.md
@@ -99,6 +94,9 @@ email-summary.md
 # Uploads and user data (mounted as volume)
 uploads/
 public/uploads/
+
+# Quadlet units can hold configured secrets
+quadlet/
 
 # Certificates and secrets (mounted as volume)
 certs/

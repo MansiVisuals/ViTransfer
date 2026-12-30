@@ -45,10 +45,10 @@ function scrollBehavior(): ScrollBehavior {
 }
 
 /**
- * The album view for every client: a floating bar and a masonry grid of the open
- * album. As a whole delivery it also opens on a cover and carries the albums as
- * tabs; opened from a project overview it does neither, because the overview is
- * the switcher. Also used on the admin share preview (without a share token).
+ * The album view for every client: a cover, a floating bar and a masonry grid of
+ * the open album. As a whole delivery it also carries the albums as tabs; opened
+ * from a project overview it does not, because the overview is the switcher.
+ * Also used on the admin share preview (without a share token).
  */
 export default function PhotoDeliveryGallery({
   projectId,
@@ -80,12 +80,15 @@ export default function PhotoDeliveryGallery({
     photos,
     totalPhotos,
     photosLoading,
+    photosError,
+    retryPhotos,
     sentinelRef,
     loadMore,
     buildPhotoUrl,
     downloadPhoto,
     downloadZip,
     downloading,
+    downloadError,
     selectedIds,
     toggleSelect,
     clearSelection,
@@ -182,6 +185,13 @@ export default function PhotoDeliveryGallery({
   const selecting = selectedIds.size > 0
   const photoTotal = visibleAlbums.reduce((sum, album) => sum + album.photoCount, 0)
   const canDownload = allowPhotoDownload && photoTotal > 0
+
+  const renderPhotosError = (spacing: string) => (
+    <div role="alert" className={cn('flex flex-col items-center gap-3 text-center', spacing)}>
+      <p className="text-sm text-muted-foreground">{t('failedToFetchPhotos')}</p>
+      <Button variant="outline" size="sm" onClick={retryPhotos}>{tc('retry')}</Button>
+    </div>
+  )
 
   return (
     <div ref={scrollRef} className="fixed inset-0 overflow-y-auto overflow-x-hidden overscroll-contain bg-background text-foreground">
@@ -316,6 +326,11 @@ export default function PhotoDeliveryGallery({
               <ThemeToggle />
             </div>
           </div>
+          {downloadError !== null && (
+            <p role="alert" className="mt-1.5 text-right text-xs text-destructive">
+              {downloadError || t('failedToGenerateDownloadLink')}
+            </p>
+          )}
         </div>
       </header>
 
@@ -331,7 +346,9 @@ export default function PhotoDeliveryGallery({
             {projectId ? t('galleryEmpty') : t('noPhotosFound')}
           </p>
         ) : photos.length === 0 ? (
-          <p className="py-24 text-center text-sm text-muted-foreground">{t('noPhotosYet')}</p>
+          photosError
+            ? renderPhotosError('py-24')
+            : <p className="py-24 text-center text-sm text-muted-foreground">{t('noPhotosYet')}</p>
         ) : (
           <>
             <PhotoGrid
@@ -343,9 +360,11 @@ export default function PhotoDeliveryGallery({
               onDownloadPhoto={downloadPhoto}
             />
             {photos.length < totalPhotos && (
-              <div ref={sentinelRef} className="flex justify-center py-10">
-                <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
-              </div>
+              photosError ? renderPhotosError('py-10') : (
+                <div ref={sentinelRef} className="flex justify-center py-10">
+                  <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+                </div>
+              )
             )}
           </>
         )}

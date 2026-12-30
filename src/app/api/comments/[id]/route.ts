@@ -4,6 +4,7 @@ import { rateLimit } from '@/lib/rate-limit'
 import { requireApiAdmin } from '@/lib/auth'
 import { cancelCommentNotification } from '@/lib/comment-helpers'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
+import { logError } from '@/lib/logging'
 export const runtime = 'nodejs'
 
 // Prevent static generation for this route
@@ -39,24 +40,9 @@ export async function DELETE(
   try {
     const { id } = await params
 
-    // Get the comment to find its project
     const existingComment = await prisma.comment.findUnique({
       where: { id },
-      select: {
-        projectId: true,
-        project: {
-          select: {
-            id: true,
-            recipients: {
-              where: { isPrimary: true },
-              take: 1,
-              select: {
-                name: true,
-              }
-            }
-          }
-        }
-      }
+      select: { id: true },
     })
 
     if (!existingComment) {
@@ -66,8 +52,26 @@ export async function DELETE(
       )
     }
 
-    // Cancel any pending notifications for this comment
-    await cancelCommentNotification(id)
+    // Replies are deleted with their parent, so they are collected for the same cleanup
+    const commentIds = [id]
+    const seen = new Set(commentIds)
+    let parents = [id]
+    while (parents.length > 0) {
+      const replies = await prisma.comment.findMany({
+        where: { parentId: { in: parents } },
+        select: { id: true },
+      })
+      parents = replies.map(reply => reply.id).filter(replyId => !seen.has(replyId))
+      for (const replyId of parents) {
+        seen.add(replyId)
+        commentIds.push(replyId)
+      }
+    }
+
+    // Cancel any pending notifications for these comments
+    for (const commentId of commentIds) {
+      await cancelCommentNotification(commentId)
+    }
 
     // Delete the comment and its replies (cascade)
     await prisma.comment.delete({
@@ -77,6 +81,7 @@ export async function DELETE(
     // Return success - client will refresh to get updated comments
     return NextResponse.json({ success: true })
   } catch (error) {
+    logError('Error deleting comment:', error)
     return NextResponse.json({ error: commentsMessages.failedToDeleteComment || 'Failed to delete comment' }, { status: 500 })
   }
 }

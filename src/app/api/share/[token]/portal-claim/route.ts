@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import crypto from 'crypto'
 import jwt from 'jsonwebtoken'
 import { prisma } from '@/lib/db'
-import { rateLimit } from '@/lib/rate-limit'
+import { rateLimitByIp } from '@/lib/rate-limit'
 import { parseBearerToken, signShareToken } from '@/lib/auth'
 import { getShareTokenTtlSeconds } from '@/lib/settings'
 import { verifyPortalSession } from '@/lib/portal-token'
@@ -18,7 +18,7 @@ export async function POST(
   { params }: { params: Promise<{ token: string }> }
 ) {
   try {
-    const limit = await rateLimit(request, {
+    const limit = await rateLimitByIp(request, {
       windowMs: 60 * 1000,
       maxRequests: 30,
       message: 'Too many requests. Please slow down.',

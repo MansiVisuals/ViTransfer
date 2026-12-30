@@ -14,9 +14,6 @@ import { apiFetch } from '@/lib/api-client'
 import { useTranslations } from 'next-intl'
 import { logError } from '@/lib/logging'
 
-// Force dynamic rendering (no static pre-rendering)
-export const dynamic = 'force-dynamic'
-
 const SECTIONS_COLLAPSED_KEY = 'vitransfer-admin-project-sections-collapsed'
 
 export default function ProjectPage() {
@@ -82,30 +79,6 @@ export default function ProjectPage() {
   // Fetch project data on mount
   useEffect(() => {
     fetchProject()
-  }, [fetchProject])
-
-  // Listen for immediate updates (approval changes, comment deletes/posts, etc.)
-  useEffect(() => {
-    const handleUpdate = () => fetchProject()
-
-    const handleCommentPosted = (e: Event) => {
-      const customEvent = e as CustomEvent
-      if (customEvent.detail?.comments) {
-        setProject((prev: any) => prev ? { ...prev, comments: customEvent.detail.comments } : prev)
-      } else {
-        fetchProject()
-      }
-    }
-
-    window.addEventListener('videoApprovalChanged', handleUpdate)
-    window.addEventListener('commentDeleted', handleUpdate)
-    window.addEventListener('commentPosted', handleCommentPosted as EventListener)
-
-    return () => {
-      window.removeEventListener('videoApprovalChanged', handleUpdate)
-      window.removeEventListener('commentDeleted', handleUpdate)
-      window.removeEventListener('commentPosted', handleCommentPosted as EventListener)
-    }
   }, [fetchProject])
 
   // Auto-refresh when videos are processing to show real-time progress
@@ -248,7 +221,6 @@ export default function ProjectPage() {
                   projectId={project.id}
                   videos={project.videos}
                   projectStatus={project.status}
-                  restrictToLatestVersion={project.restrictCommentsToLatestVersion}
                   onRefresh={fetchProject}
                   sortMode={sortMode}
                   maxRevisions={project.maxRevisions}

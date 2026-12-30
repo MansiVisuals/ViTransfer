@@ -185,16 +185,18 @@ export function parseTimecodeInput(input: string, fps: number = 24): string {
 }
 
 /**
- * Convert timecode string to seconds with a half-frame offset for seeking.
- * Landing in the middle of the target frame prevents browser seek imprecision
- * from snapping to the previous frame.
+ * Convert timecode string to seconds with a quarter-frame offset for seeking.
+ * Landing inside the target frame prevents browser seek imprecision from
+ * snapping to the previous frame. The offset stays below half a frame because
+ * secondsToTimecode rounds to the nearest frame, so half a frame reads back as
+ * the next one.
  * @param timecode - HH:MM:SS:FF or HH:MM:SS;FF format
  * @param fps - Frames per second of the video
- * @returns Total seconds targeting the center of the frame
+ * @returns Total seconds, a quarter frame into the target frame
  */
 export function timecodeToSeekSeconds(timecode: string, fps: number = 24): number {
-  const halfFrame = 1 / (fps * 2)
-  return timecodeToSeconds(timecode, fps) + halfFrame
+  const quarterFrame = 1 / (fps * 4)
+  return timecodeToSeconds(timecode, fps) + quarterFrame
 }
 
 /**
@@ -251,4 +253,23 @@ export function formatCommentTimestamp(params: {
   } catch {
     return '00:00'
   }
+}
+
+/**
+ * Format a playback position for the player controls in the project's timestamp mode
+ */
+export function formatTimeWithMode(
+  seconds: number,
+  fps: number,
+  videoDurationSeconds: number,
+  mode: 'TIMECODE' | 'AUTO'
+): string {
+  if (!seconds || isNaN(seconds) || !isFinite(seconds)) return mode === 'TIMECODE' ? '00:00:00:00' : '0:00'
+
+  return formatCommentTimestamp({
+    timecode: secondsToTimecode(seconds, fps),
+    fps,
+    videoDurationSeconds,
+    mode,
+  })
 }

@@ -6,18 +6,16 @@ import { getTusUploadErrorMessage, createTusAfterResponseHandler, createTusShoul
 import { getTusChunkSizeBytes, TUS_RETRY_DELAYS_MS } from '@/lib/transfer-tuning'
 import { useS3MultipartUpload } from '@/hooks/useS3MultipartUpload'
 import { useStorageProvider } from '@/components/StorageConfigProvider'
+import { randomId } from '@/lib/random-id'
 
 export interface QueuedPhotoUpload {
   id: string
   file: File
-  photoId: string | null
   albumId: string
 
-  status: 'queued' | 'uploading' | 'completed' | 'error'
+  status: 'queued' | 'uploading' | 'error'
   progress: number
   error: string | null
-
-  createdAt: number
 }
 
 interface UsePhotoUploadQueueOptions {
@@ -41,6 +39,7 @@ export function usePhotoUploadQueue({
   const photoIdsMap = useRef<Map<string, string>>(new Map())
   const uploadRefsMap = useRef<Map<string, tus.Upload>>(new Map())
   const s3AbortKeysMap = useRef<Map<string, string>>(new Map())
+  const cancelledIds = useRef<Set<string>>(new Set())
   const queueRef = useRef(queue)
   const { startUpload: startS3Upload, abortUpload: abortS3Upload } = useS3MultipartUpload()
   const storageProvider = useStorageProvider()
@@ -50,25 +49,23 @@ export function usePhotoUploadQueue({
   }, [queue])
 
   const addToQueue = useCallback((file: File, targetAlbumId?: string): string => {
-    const uploadId = `photo-upload-${crypto.randomUUID()}`
+    const uploadId = `photo-upload-${randomId()}`
 
     setQueue(prev => [...prev, {
       id: uploadId,
       file,
-      photoId: null,
       albumId: targetAlbumId || albumId,
       status: 'queued',
       progress: 0,
       error: null,
-      createdAt: Date.now(),
     }])
 
     return uploadId
   }, [albumId])
 
-  useEffect(() => {
-    const hasActiveUploads = queue.some(u => u.status === 'uploading' || u.status === 'queued')
+  const hasActiveUploads = queue.some(u => u.status === 'uploading' || u.status === 'queued')
 
+  useEffect(() => {
     if (hasActiveUploads) {
       const handleBeforeUnload = (e: BeforeUnloadEvent) => {
         e.preventDefault()
@@ -79,7 +76,7 @@ export function usePhotoUploadQueue({
       window.addEventListener('beforeunload', handleBeforeUnload)
       return () => window.removeEventListener('beforeunload', handleBeforeUnload)
     }
-  }, [queue])
+  }, [hasActiveUploads])
 
   const startUpload = useCallback(async (uploadId: string) => {
     const upload = queueRef.current.find(u => u.id === uploadId)
@@ -98,12 +95,27 @@ export function usePhotoUploadQueue({
       })
 
       const photoId: string = response.photoId
-      photoIdsMap.current.set(uploadId, photoId)
 
       const deletePhotoRecord = async () => {
         try {
           await apiDelete(`/api/projects/${projectId}/photo-albums/${targetAlbumId}/photos/${photoId}`)
         } catch {}
+      }
+
+      if (cancelledIds.current.has(uploadId)) {
+        await deletePhotoRecord()
+        return
+      }
+
+      photoIdsMap.current.set(uploadId, photoId)
+
+      const handleProgress = (bytesUploaded: number, bytesTotal: number) => {
+        const percentage = Math.round((bytesUploaded / bytesTotal) * 100)
+        setQueue(prev => {
+          const current = prev.find(u => u.id === uploadId)
+          if (!current || current.progress === percentage) return prev
+          return prev.map(u => u.id === uploadId ? { ...u, progress: percentage } : u)
+        })
       }
 
       if (storageProvider === 's3') {
@@ -114,18 +126,9 @@ export function usePhotoUploadQueue({
           upload.file,
           { photoId },
           {
-            onProgress: (bytesUploaded, bytesTotal) => {
-              const percentage = Math.round((bytesUploaded / bytesTotal) * 100)
-              setQueue(prev => prev.map(u =>
-                u.id === uploadId ? { ...u, progress: percentage } : u
-              ))
-            },
+            onProgress: handleProgress,
             onSuccess: () => {
-              setQueue(prev => prev.map(u =>
-                u.id === uploadId
-                  ? { ...u, status: 'completed' as const, progress: 100, photoId }
-                  : u
-              ))
+              setQueue(prev => prev.filter(u => u.id !== uploadId))
               s3AbortKeysMap.current.delete(uploadId)
               photoIdsMap.current.delete(uploadId)
               onUploadComplete?.()
@@ -158,20 +161,11 @@ export function usePhotoUploadQueue({
           onAfterResponse: createTusAfterResponseHandler(tusRef),
           onShouldRetry: createTusShouldRetryHandler(tusRef),
 
-          onProgress: (bytesUploaded, bytesTotal) => {
-            const percentage = Math.round((bytesUploaded / bytesTotal) * 100)
-            setQueue(prev => prev.map(u =>
-              u.id === uploadId ? { ...u, progress: percentage } : u
-            ))
-          },
+          onProgress: handleProgress,
 
           onSuccess: () => {
             resetTusAuthRetry(tusRef.current)
-            setQueue(prev => prev.map(u =>
-              u.id === uploadId
-                ? { ...u, status: 'completed' as const, progress: 100, photoId }
-                : u
-            ))
+            setQueue(prev => prev.filter(u => u.id !== uploadId))
             uploadRefsMap.current.delete(uploadId)
             photoIdsMap.current.delete(uploadId)
             onUploadComplete?.()
@@ -223,6 +217,8 @@ export function usePhotoUploadQueue({
   }, [queue, maxConcurrent, startUpload])
 
   const cancelUpload = useCallback(async (uploadId: string) => {
+    cancelledIds.current.add(uploadId)
+
     if (storageProvider === 's3') {
       const s3Key = s3AbortKeysMap.current.get(uploadId)
       if (s3Key) {
@@ -249,23 +245,9 @@ export function usePhotoUploadQueue({
     setQueue(prev => prev.filter(u => u.id !== uploadId))
   }, [projectId, abortS3Upload, storageProvider])
 
-  const clearFinished = useCallback(() => {
-    setQueue(prev => prev.filter(u => u.status === 'queued' || u.status === 'uploading'))
-  }, [])
-
-  const stats = {
-    total: queue.length,
-    queued: queue.filter(u => u.status === 'queued').length,
-    uploading: queue.filter(u => u.status === 'uploading').length,
-    completed: queue.filter(u => u.status === 'completed').length,
-    error: queue.filter(u => u.status === 'error').length,
-  }
-
   return {
     queue,
-    stats,
     addToQueue,
     cancelUpload,
-    clearFinished,
   }
 }

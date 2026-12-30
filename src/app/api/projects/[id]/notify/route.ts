@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db'
-import { sendNewVersionEmail, sendProjectGeneralNotificationEmail, sendPasswordEmail, getRecipientLocale } from '@/lib/email'
+import { sendNewVersionEmail, sendProjectGeneralNotificationEmail, sendPasswordEmail, getRecipientLocales } from '@/lib/email'
 import { generateShareUrl } from '@/lib/url'
 import { requireApiAdmin } from '@/lib/auth'
 import { getShareContents } from '@/lib/project-access'
@@ -11,6 +11,7 @@ import { buildUnsubscribeUrl, generateRecipientUnsubscribeToken } from '@/lib/un
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
 import { isSmtpConfigured } from '@/lib/settings'
+import { safeParseBody } from '@/lib/validation'
 
 export const runtime = 'nodejs'
 
@@ -48,8 +49,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     }
 
     const { id: projectId } = await params
-    const body = await request.json()
-    const { videoId, notifyEntireProject: requestedEntireProject, sendPasswordSeparately } = body
+    const parsedBody = await safeParseBody(request)
+    if (!parsedBody.success) return parsedBody.response
+    const { videoId, notifyEntireProject: requestedEntireProject, sendPasswordSeparately } = parsedBody.data ?? {}
 
     // Get project details including password
     const project = await prisma.project.findUnique({
@@ -111,8 +113,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   return NextResponse.json({ error: projectMessages.videoIdRequiredForNotification || 'videoId is required for specific video notification' }, { status: 400 })
       }
 
-      video = await prisma.video.findUnique({
-        where: { id: videoId },
+      video = await prisma.video.findFirst({
+        where: { id: videoId, projectId },
         select: {
           name: true,
           versionLabel: true,
@@ -133,8 +135,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     }
 
     // Send emails to all recipients with email addresses
-    const emailPromises = recipients
-      .filter(recipient => recipient.email)
+    const recipientsWithEmails = recipients.filter(r => r.email)
+    const recipientLocales = await getRecipientLocales(recipientsWithEmails.map(r => r.email!))
+
+    const emailPromises = recipientsWithEmails
       .map(async (recipient) => {
         let unsubscribeUrl: string | undefined
         try {
@@ -148,9 +152,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
           unsubscribeUrl = undefined
         }
 
+        const recipientLocale = recipientLocales.get(recipient.email!)
+
         if (notifyEntireProject) {
-          // Resolve per-recipient locale
-          const recipientLocale = await getRecipientLocale(recipient.email!)
           return sendProjectGeneralNotificationEmail({
             clientEmail: recipient.email!,
             clientName: recipient.name || 'Client',
@@ -164,8 +168,6 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
             locale: recipientLocale,
           })
         } else {
-          // Resolve per-recipient locale
-          const recipientLocale = await getRecipientLocale(recipient.email!)
           return sendNewVersionEmail({
             clientEmail: recipient.email!,
             clientName: recipient.name || 'Client',
@@ -181,11 +183,11 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       })
 
     const results = await Promise.allSettled(emailPromises)
-    const successCount = results.filter(r => r.status === 'fulfilled' && (r.value as any).success).length
+    const wasSent = (r: PromiseSettledResult<unknown>) => r.status === 'fulfilled' && (r.value as any).success
 
-    // Get recipients with emails who were actually sent
-    const recipientsWithEmails = recipients.filter(r => r.email)
-    const successfulRecipients = recipientsWithEmails.slice(0, successCount)
+    // Same order as the promises above, so results line up by index
+    const successfulRecipients = recipientsWithEmails.filter((_, i) => wasSent(results[i]))
+    const successCount = successfulRecipients.length
 
     // Send password emails if requested
     let passwordSuccessCount = 0
@@ -197,8 +199,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
         const decryptedPassword = decrypt(project.sharePassword)
 
-        const passwordPromises = recipients
-          .filter(recipient => recipient.email)
+        const passwordPromises = recipientsWithEmails
           .map(recipient =>
             (async () => {
               let unsubscribeUrl: string | undefined
@@ -213,23 +214,20 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
                 unsubscribeUrl = undefined
               }
 
-              // Resolve per-recipient locale
-              const recipientLocale = await getRecipientLocale(recipient.email!)
-
               return sendPasswordEmail({
               clientEmail: recipient.email!,
               clientName: recipient.name || 'Client',
               projectTitle: project.title,
               password: decryptedPassword,
                 unsubscribeUrl,
-                locale: recipientLocale,
+                locale: recipientLocales.get(recipient.email!),
               })
             })()
           )
 
         const passwordResults = await Promise.allSettled(passwordPromises)
-        passwordSuccessCount = passwordResults.filter(r => r.status === 'fulfilled' && (r.value as any).success).length
-        successfulPasswordRecipients = recipientsWithEmails.slice(0, passwordSuccessCount)
+        successfulPasswordRecipients = recipientsWithEmails.filter((_, i) => wasSent(passwordResults[i]))
+        passwordSuccessCount = successfulPasswordRecipients.length
       } catch (error) {
         logError('Error sending password emails:', error)
       }

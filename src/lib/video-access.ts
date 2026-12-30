@@ -1,12 +1,14 @@
 import crypto from 'crypto'
+import { isIP } from 'net'
 import { NextRequest } from 'next/server'
 import { prisma } from './db'
 import { logError, logMessage } from './logging'
 import { getClientIpAddress } from './utils'
 import { getClientSessionTimeoutSeconds, getDownloadLinkSettings } from './settings'
 import { getRedis } from './redis'
+import { isShareAccessRevokedSince } from './session-invalidation'
 
-type CachedValue<T> = { value: T; expiresAt: number; version?: string }
+type CachedValue<T> = { value: T; expiresAt: number }
 type SecuritySettingsResult = {
   hotlinkProtection: string
   ipRateLimit: number
@@ -26,15 +28,8 @@ const securitySettingsCache: CachedValue<SecuritySettingsResult> = {
     trackSecurityLogs: true,
     trackAnalytics: true
   },
-  expiresAt: 0,
-  version: undefined
+  expiresAt: 0
 }
-
-const TOKEN_CACHE_TTL_MS = 10_000
-const TOKEN_CACHE_MAX_ENTRIES = 500
-type CachedTokenEntry = CachedValue<VideoAccessToken>
-const tokenVerificationCache = new Map<string, CachedTokenEntry>()
-const TOKEN_REV_VERSION_KEY = 'video_token_rev_version'
 
 interface VideoAccessToken {
   videoId: string
@@ -44,10 +39,12 @@ interface VideoAccessToken {
   ipAddress: string
   createdAt: number
   isAdmin: boolean
+  /** Absent on tokens minted before the field existed; those keep their download ability. */
+  canDownload?: boolean
 }
 
 /**
- * Generate a time-limited video access token with session binding
+ * Generate a time-limited video access token.
  * Tokens are cached per session to prevent token proliferation
  */
 export async function generateVideoAccessToken(
@@ -57,16 +54,33 @@ export async function generateVideoAccessToken(
   request: NextRequest,
   sessionId: string,
   /** Download links need to outlive the client session — see getDownloadLinkSettings */
-  purpose: 'stream' | 'download' = 'stream'
+  purpose: 'stream' | 'download' = 'stream',
+  /** Whether the token may be redeemed with ?download=true */
+  canDownload: boolean = true
 ): Promise<string> {
   const redis = getRedis()
+  const isAdmin = sessionId.startsWith('admin:')
 
-  const cacheKey = `video_token_cache:${sessionId}:${videoId}:${quality}:${purpose}`
+  const ttlSeconds = purpose === 'download'
+    ? (await getDownloadLinkSettings()).ttlSeconds
+    : await getClientSessionTimeoutSeconds()
+
+  const cacheKey = `video_token_cache:${sessionId}:${videoId}:${quality}:${purpose}${canDownload ? '' : ':view'}`
   const cachedToken = await redis.get(cacheKey)
 
   if (cachedToken) {
-    const tokenData = await redis.get(`video_access:${cachedToken}`)
-    if (tokenData) {
+    const [cachedRaw, remainingSeconds] = await Promise.all([
+      redis.get(`video_access:${cachedToken}`),
+      redis.ttl(`video_access:${cachedToken}`),
+    ])
+    const cachedData = parseTokenData(cachedRaw)
+    // Reused only in the first half of its life, so a player that starts now is not cut off soon after.
+    // A token from before a share invalidation would be refused at redemption.
+    if (
+      cachedData &&
+      remainingSeconds > ttlSeconds / 2 &&
+      (isAdmin || !(await isShareAccessRevokedSince(projectId, cachedData.createdAt)))
+    ) {
       return cachedToken
     }
   }
@@ -81,12 +95,9 @@ export async function generateVideoAccessToken(
     sessionId,
     ipAddress,
     createdAt: Date.now(),
-    isAdmin: sessionId.startsWith('admin:'),
+    isAdmin,
+    canDownload,
   }
-
-  const ttlSeconds = purpose === 'download'
-    ? (await getDownloadLinkSettings()).ttlSeconds
-    : await getClientSessionTimeoutSeconds()
 
   await redis.setex(
     `video_access:${token}`,
@@ -99,81 +110,58 @@ export async function generateVideoAccessToken(
   return token
 }
 
-/**
- * Verify video access token and validate session binding
- */
-export async function verifyVideoAccessToken(
-  token: string,
-  request: NextRequest,
-  sessionId: string
-): Promise<VideoAccessToken | null> {
-  const redis = getRedis()
-  const now = Date.now()
+function parseTokenData(data: string | null): VideoAccessToken | null {
+  if (!data) return null
 
-  const revVersion = (await redis.get(TOKEN_REV_VERSION_KEY)) || '0'
-  const cacheKey = `${token}:${sessionId}:${revVersion}`
-  const cached = tokenVerificationCache.get(cacheKey)
-
-  if (cached) {
-    if (cached.expiresAt > now && cached.version === revVersion) {
-      return cached.value
-    }
-    tokenVerificationCache.delete(cacheKey)
-  }
-
-  const key = `video_access:${token}`
-  const data = await redis.get(key)
-
-  if (!data) {
-    return null
-  }
-
-  let tokenData: VideoAccessToken
   try {
-    tokenData = JSON.parse(data)
-
-    if (!tokenData.videoId || !tokenData.projectId || !tokenData.sessionId) {
-      logMessage(`[SECURITY] Invalid token data structure (tokenPrefix=${token.substring(0, 10)})`)
-      return null
-    }
-  } catch (error) {
-    logError(`[SECURITY] Failed to parse video access token data (tokenPrefix=${token.substring(0, 10)})`, error)
+    const tokenData = JSON.parse(data) as VideoAccessToken
+    if (!tokenData.videoId || !tokenData.projectId || !tokenData.sessionId) return null
+    return tokenData
+  } catch {
     return null
   }
-
-  const isAdminSession = tokenData.isAdmin === true
-
-  if (!isAdminSession) {
-    if (tokenData.sessionId !== sessionId) {
-      await logSecurityEvent({
-        type: 'TOKEN_SESSION_MISMATCH',
-        severity: 'WARNING',
-        projectId: tokenData.projectId,
-        videoId: tokenData.videoId,
-        sessionId,
-        ipAddress: getClientIpAddress(request),
-        details: { expectedSession: tokenData.sessionId }
-      })
-
-      return null
-    }
-  }
-
-  tokenVerificationCache.set(cacheKey, {
-    value: tokenData,
-    expiresAt: now + TOKEN_CACHE_TTL_MS,
-    version: revVersion
-  })
-
-  if (tokenVerificationCache.size > TOKEN_CACHE_MAX_ENTRIES) {
-    tokenVerificationCache.clear()
-  }
-
-  return tokenData
 }
 
 /**
- * Detect potential hotlinking attempts using referer analysis and session validation
+ * Load a video access token. The token is a bearer capability: it is not bound
+ * to the caller's session or IP, so revocation is checked by the caller.
+ */
+export async function verifyVideoAccessToken(token: string): Promise<VideoAccessToken | null> {
+  const data = await getRedis().get(`video_access:${token}`)
+  if (!data) return null
+
+  const tokenData = parseTokenData(data)
+  if (!tokenData) {
+    logMessage(`[SECURITY] Invalid video access token data (tokenPrefix=${token.substring(0, 10)})`)
+  }
+  return tokenData
+}
+
+function isSameOrSubdomain(host: string, domain: string): boolean {
+  return host === domain || host.endsWith(`.${domain}`)
+}
+
+/**
+ * Canonical text form of an IP address, or null when the value is not one.
+ * IPv6 is lower-cased and zero-compressed; an IPv4-mapped address becomes plain IPv4.
+ */
+export function normalizeIpAddress(value: string): string | null {
+  const address = value.trim().replace(/%.*$/, '')
+  const version = isIP(address)
+  if (version === 4) return address
+  if (version !== 6) return null
+
+  const canonical = new URL(`http://[${address}]`).hostname.slice(1, -1)
+  const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(canonical)
+  if (!mapped) return canonical
+
+  const high = parseInt(mapped[1], 16)
+  const low = parseInt(mapped[2], 16)
+  return `${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`
+}
+
+/**
+ * Detect potential hotlinking attempts using referer analysis and request frequency
  */
 export async function detectHotlinking(
   request: NextRequest,
@@ -186,44 +174,53 @@ export async function detectHotlinking(
   const referer = request.headers.get('referer') || request.headers.get('origin')
   const host = request.headers.get('host')
 
+  let refererHost: string | null = null
+  let requestHost: string | null = null
   if (referer && host) {
     try {
-      const refererUrl = new URL(referer)
-      const refererHost = refererUrl.hostname
+      refererHost = new URL(referer).hostname.toLowerCase()
+      requestHost = new URL(`http://${host}`).hostname.toLowerCase()
+    } catch {
+      // A referer that does not parse is treated as absent
+    }
+  }
 
-      if (host && !refererHost.includes(host) && !host.includes(refererHost)) {
-        const blockedDomains = await getBlockedDomains()
-        if (blockedDomains.some(domain => refererHost.includes(domain))) {
-          return {
-            isHotlinking: true,
-            reason: `Blocked domain: ${refererHost}`,
-            severity: 'CRITICAL'
-          }
-        }
+  if (
+    refererHost &&
+    requestHost &&
+    !isSameOrSubdomain(refererHost, requestHost) &&
+    !isSameOrSubdomain(requestHost, refererHost)
+  ) {
+    const externalHost = refererHost
+    const blockedDomains = await getBlockedDomains().catch((error) => {
+      logError('[BLOCKLIST] Failed to load blocked domains:', error)
+      return [] as string[]
+    })
+    const isBlockedDomain = blockedDomains.some(domain => isSameOrSubdomain(externalHost, domain.toLowerCase()))
 
-        await logSecurityEvent({
-          type: 'HOTLINK_DETECTED',
-          severity: 'WARNING',
-          projectId,
-          videoId,
-          sessionId,
-          ipAddress: getClientIpAddress(request),
-          referer,
-          details: { refererHost }
-        })
+    await logSecurityEvent({
+      type: 'HOTLINK_DETECTED',
+      severity: isBlockedDomain ? 'CRITICAL' : 'WARNING',
+      projectId,
+      videoId,
+      sessionId,
+      ipAddress: getClientIpAddress(request),
+      referer: referer || undefined,
+      details: isBlockedDomain ? { refererHost: externalHost, blockedDomain: true } : { refererHost: externalHost }
+    })
 
-        return {
-          isHotlinking: true,
-          reason: `External referer: ${refererHost}`,
-          severity: 'WARNING'
-        }
-      }
-    } catch (error) {}
+    return {
+      isHotlinking: true,
+      reason: `${isBlockedDomain ? 'Blocked domain' : 'External referer'}: ${externalHost}`,
+      severity: isBlockedDomain ? 'CRITICAL' : 'WARNING'
+    }
   }
 
   const freqKey = `video_freq:${sessionId}:${videoId}`
   const count = await redis.incr(freqKey)
-  await redis.expire(freqKey, 300)
+  if (count === 1) {
+    await redis.expire(freqKey, 300)
+  }
 
   if (count > 3000) {
     if (count % 500 === 0) {
@@ -246,9 +243,10 @@ export async function detectHotlinking(
   }
 
   const ipAddress = getClientIpAddress(request)
+  const comparableIp = normalizeIpAddress(ipAddress) ?? ipAddress
 
   const blockedIPs = await getBlockedIPs()
-  if (blockedIPs.includes(ipAddress)) {
+  if (blockedIPs.some(entry => (normalizeIpAddress(entry) ?? entry) === comparableIp)) {
     await logSecurityEvent({
       type: 'BLOCKED_IP_ATTEMPT',
       severity: 'CRITICAL',
@@ -272,17 +270,12 @@ export async function detectHotlinking(
 export async function trackVideoAccess(params: {
   videoId: string
   projectId: string
-  sessionId: string
-  tokenId?: string
-  request: NextRequest
-  quality: string
-  bandwidth?: number
-  eventType: 'PAGE_VISIT' | 'DOWNLOAD_COMPLETE'
+  eventType: 'DOWNLOAD_COMPLETE'
   assetId?: string // Single asset download
   assetIds?: string[] // Multiple assets downloaded as ZIP
   isAdmin?: boolean
 }) {
-  const { videoId, projectId, bandwidth: _bandwidth, eventType, sessionId, assetId, assetIds, isAdmin } = params
+  const { videoId, projectId, eventType, assetId, assetIds, isAdmin } = params
 
   const settings = await getSecuritySettings()
   if (!settings.trackAnalytics) {
@@ -336,13 +329,6 @@ export async function logSecurityEvent(params: {
         wasBlocked: params.wasBlocked || false,
       }
     })
-
-    const redis = getRedis()
-    await redis.lpush('security:events:recent', JSON.stringify({
-      ...params,
-      timestamp: new Date().toISOString()
-    }))
-    await redis.ltrim('security:events:recent', 0, 999)
   } catch (error) {
     logError('[SECURITY_EVENT] Failed to log:', error)
   }
@@ -374,8 +360,7 @@ export async function getSecuritySettings() {
       sessionRateLimit: true,
       shareSessionRateLimit: true,
       trackSecurityLogs: true,
-      trackAnalytics: true,
-      updatedAt: true
+      trackAnalytics: true
     }
   })
 
@@ -390,7 +375,6 @@ export async function getSecuritySettings() {
 
   securitySettingsCache.value = value
   securitySettingsCache.expiresAt = now + SECURITY_SETTINGS_CACHE_TTL_MS
-  securitySettingsCache.version = settings?.updatedAt?.toISOString()
 
   await redis.setex(REDIS_KEY, 300, JSON.stringify(value))
 

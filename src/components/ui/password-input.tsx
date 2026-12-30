@@ -3,7 +3,7 @@ import { Eye, EyeOff } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Button } from './button'
 
-export interface PasswordInputProps
+interface PasswordInputProps
   extends React.InputHTMLAttributes<HTMLInputElement> {
   showToggle?: boolean
 }

@@ -4,7 +4,8 @@
 # Examples:
 #   ./build-multiarch.sh 0.8.5        # Tags: 0.8.5, latest (release — always --no-cache)
 #   ./build-multiarch.sh --dev        # Tags: dev
-#   ./build-multiarch.sh -dev0.8.5    # Tags: dev-0.8.5
+#   ./build-multiarch.sh -dev0.8.5    # Tags: dev0.8.5
+#   ./build-multiarch.sh --dev-0.8.5  # Tags: dev-0.8.5
 #   ./build-multiarch.sh              # Tags: latest (release — always --no-cache)
 # Release builds (any non-dev version) always build with --no-cache.
 

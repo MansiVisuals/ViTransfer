@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db'
 import { requireApiAdmin } from '@/lib/auth'
 import { rateLimit } from '@/lib/rate-limit'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
+import { logError } from '@/lib/logging'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -33,7 +34,8 @@ export async function DELETE(request: NextRequest, { params }: { params: Promise
       return NextResponse.json({ error: projectMessages.savedViewNotFound || 'Not found' }, { status: 404 })
     }
     return NextResponse.json({ success: true })
-  } catch {
+  } catch (error) {
+    logError('[SAVED_VIEWS] Failed to delete saved view:', error)
     return NextResponse.json(
       { error: projectMessages.unableToProcessRequest || 'Unable to process request' },
       { status: 500 }

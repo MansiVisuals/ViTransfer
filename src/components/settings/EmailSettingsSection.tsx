@@ -3,7 +3,6 @@ import { Label } from '@/components/ui/label'
 import { Button } from '@/components/ui/button'
 import { PasswordInput } from '@/components/ui/password-input'
 import { ScheduleSelector } from '@/components/ScheduleSelector'
-import { CollapsibleSection } from '@/components/ui/collapsible-section'
 import { Send, Loader2 } from 'lucide-react'
 import { useTranslations } from 'next-intl'
 
@@ -36,13 +35,6 @@ export interface EmailSettingsContentProps {
   setAdminNotificationTime: (value: string) => void
   adminNotificationDay: number
   setAdminNotificationDay: (value: number) => void
-}
-
-interface EmailSettingsSectionProps extends EmailSettingsContentProps {
-
-  // Collapsible state
-  show: boolean
-  setShow: (value: boolean) => void
 }
 
 export function EmailSettingsContent({
@@ -260,21 +252,5 @@ export function EmailSettingsContent({
           />
         </div>
     </div>
-  )
-}
-
-export function EmailSettingsSection({ show, setShow, ...contentProps }: EmailSettingsSectionProps) {
-  const t = useTranslations('settings')
-  return (
-    <CollapsibleSection
-      className="border-border"
-      title={t('email.title')}
-      description={t('email.description')}
-      open={show}
-      onOpenChange={setShow}
-      contentClassName="space-y-4 border-t pt-4"
-    >
-      <EmailSettingsContent {...contentProps} />
-    </CollapsibleSection>
   )
 }

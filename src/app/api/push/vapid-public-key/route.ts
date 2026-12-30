@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getVapidPublicKey } from '@/lib/push-notifications'
-import { rateLimit } from '@/lib/rate-limit'
+import { rateLimitByIp } from '@/lib/rate-limit'
 import { getConfiguredLocale, loadLocaleMessages } from '@/i18n/locale'
 import { logError } from '@/lib/logging'
 
@@ -19,7 +19,7 @@ export async function GET(request: NextRequest) {
   const webPushMessages = messages?.settings?.webPush || {}
 
   // Rate limit: 30 requests per minute per IP (public endpoint)
-  const rateLimitResult = await rateLimit(
+  const rateLimitResult = await rateLimitByIp(
     request,
     { windowMs: 60 * 1000, maxRequests: 30, message: webPushMessages.tooManyVapidKeyRequests || 'Too many requests. Please wait.' },
     'vapid-key'

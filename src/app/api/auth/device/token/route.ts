@@ -5,7 +5,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { getDeviceCodeStatus, consumeDeviceCode, checkPollRate } from '@/lib/device-code'
 import { issueAdminTokens } from '@/lib/auth'
 import { prisma } from '@/lib/db'
-import { rateLimit } from '@/lib/rate-limit'
+import { rateLimitByIp } from '@/lib/rate-limit'
 import { logSecurityEvent } from '@/lib/video-access'
 import { getClientIpAddress } from '@/lib/utils'
 import { safeParseBody } from '@/lib/validation'
@@ -34,7 +34,7 @@ export async function POST(request: NextRequest) {
   const authMessages = messages?.auth || {}
 
   // Rate limit: 120 requests per 10 minutes per IP (polling at 5s = 120 in 10min)
-  const rateLimitResult = await rateLimit(request, {
+  const rateLimitResult = await rateLimitByIp(request, {
     windowMs: 10 * 60 * 1000,
     maxRequests: 120,
     message: authMessages.tooManyTokenRequests || 'Too many token requests.',
@@ -54,19 +54,15 @@ export async function POST(request: NextRequest) {
   try {
     const parsed = await safeParseBody(request)
     if (!parsed.success) return parsed.response
-    const { deviceCode, clientId } = parsed.data
+    const { deviceCode, clientId } = parsed.data ?? {}
 
-    if (!deviceCode || !clientId) {
+    // Validated before use: deviceCode becomes part of a Redis key.
+    if (
+      typeof deviceCode !== 'string' || typeof clientId !== 'string' ||
+      !deviceCode || !clientId || deviceCode.length > 128 || clientId.length > 128
+    ) {
       return NextResponse.json(
         { error: 'device_code and client_id are required' },
-        { status: 400 }
-      )
-    }
-
-    const tooFast = await checkPollRate(deviceCode)
-    if (tooFast) {
-      return NextResponse.json(
-        { error: 'slow_down', interval: 10 },
         { status: 400 }
       )
     }
@@ -87,6 +83,15 @@ export async function POST(request: NextRequest) {
       )
     }
 
+    // The poll timestamp is only stored for a device code that exists.
+    const tooFast = await checkPollRate(deviceCode)
+    if (tooFast) {
+      return NextResponse.json(
+        { error: 'slow_down', interval: 10 },
+        { status: 400 }
+      )
+    }
+
     switch (codeData.status) {
       case 'pending':
         return NextResponse.json(
@@ -94,19 +99,7 @@ export async function POST(request: NextRequest) {
           { status: 400 }
         )
 
-      case 'denied':
-        return NextResponse.json(
-          { error: 'access_denied' },
-          { status: 400 }
-        )
-
       case 'expired':
-        return NextResponse.json(
-          { error: 'expired_token' },
-          { status: 400 }
-        )
-
-      case 'consumed':
         return NextResponse.json(
           { error: 'expired_token' },
           { status: 400 }

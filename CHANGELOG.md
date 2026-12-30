@@ -90,6 +90,7 @@ Security, reliability and cleanup pass across the app, the worker and the contai
 - Stored file types are normalised before being used as a response content type; inline-served client uploads are sandboxed.
 - Compressed IPv6 addresses were not anonymised.
 - CI: `workflow_dispatch` inputs are passed through the environment and validated.
+- Bump parse5 to 8.1.1, domutils to 4.1.2 and minimatch to 11.0.31
 
 ## [1.4.12] - 2026-12-21
 

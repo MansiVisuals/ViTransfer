@@ -15,20 +15,28 @@ if ! command -v openssl &> /dev/null; then
     exit 1
 fi
 
+if ! grep -q "CHANGE_THIS_PASSWORD" vitransfer-postgres.container; then
+    echo "❌ The Quadlet files are already configured."
+    echo "   Restore the *.container.bak files to start over."
+    exit 1
+fi
+
+# Escape a value for a sed replacement that uses '#' as the delimiter
+sed_escape() {
+    printf '%s' "$1" | sed -e 's/[\\&#]/\\&/g'
+}
+
 # Generate secrets
 echo "🔑 Generating secure secrets..."
-POSTGRES_PASSWORD=$(openssl rand -base64 32)
-REDIS_PASSWORD=$(openssl rand -base64 32)
+# Hex only: the Postgres password is embedded in DATABASE_URL
+POSTGRES_PASSWORD=$(openssl rand -hex 32)
+REDIS_PASSWORD=$(openssl rand -hex 32)
 ENCRYPTION_KEY=$(openssl rand -hex 32)
 JWT_SECRET=$(openssl rand -hex 32)
 JWT_REFRESH_SECRET=$(openssl rand -hex 32)
 SHARE_TOKEN_SECRET=$(openssl rand -hex 32)
 echo "✅ Secrets generated"
 echo ""
-
-# Ask for domain
-read -p "🌐 Enter your domain (e.g., https://vitransfer.example.com) [http://localhost:4321]: " DOMAIN
-DOMAIN=${DOMAIN:-http://localhost:4321}
 
 # Ask for admin credentials (REQUIRED)
 echo "Admin credentials are REQUIRED for initial setup:"
@@ -42,17 +50,31 @@ while true; do
 done
 
 while true; do
-    read -sp "Enter admin password (min 8 characters): " ADMIN_PASSWORD
+    read -sp "Enter admin password (min 12 characters, mixed case, number, special character): " ADMIN_PASSWORD
     echo ""
-    if [[ ${#ADMIN_PASSWORD} -ge 8 ]]; then
+    # systemd splits on spaces and quotes, and expands % and $ in unit files
+    case "$ADMIN_PASSWORD" in
+        *[[:space:]\"\'\\%\$]*)
+            echo "Password cannot contain spaces, quotes, backslashes, % or \$. Please try again."
+            continue
+            ;;
+    esac
+    if [[ ${#ADMIN_PASSWORD} -ge 12 && "$ADMIN_PASSWORD" =~ [[:upper:]] && "$ADMIN_PASSWORD" =~ [[:lower:]] \
+        && "$ADMIN_PASSWORD" =~ [[:digit:]] && "$ADMIN_PASSWORD" =~ [^[:alnum:]] ]]; then
         break
     else
-        echo "Password must be at least 8 characters. Please try again."
+        echo "Password needs at least 12 characters with an uppercase letter, a lowercase letter, a number and a special character. Please try again."
     fi
 done
 
-read -p "Enter admin display name [Admin]: " ADMIN_NAME
-ADMIN_NAME=${ADMIN_NAME:-Admin}
+while true; do
+    read -p "Enter admin display name [Admin]: " ADMIN_NAME
+    ADMIN_NAME=${ADMIN_NAME:-Admin}
+    case "$ADMIN_NAME" in
+        *[\"\'\\%\$]*) echo "Name cannot contain quotes, backslashes, % or \$. Please try again." ;;
+        *) break ;;
+    esac
+done
 
 # Ask for port
 read -p "🔌 Enter port to expose [4321]: " APP_PORT
@@ -60,7 +82,6 @@ APP_PORT=${APP_PORT:-4321}
 
 echo ""
 echo "📝 Configuration Summary:"
-echo "  Domain: ${DOMAIN}"
 echo "  Admin Email: ${ADMIN_EMAIL}"
 echo "  Admin Name: ${ADMIN_NAME}"
 echo "  Port: ${APP_PORT}"
@@ -93,10 +114,9 @@ sed -i.bak \
     -e "s#CHANGE_THIS_SECRET#${JWT_SECRET}#g" \
     -e "s#CHANGE_THIS_SHARE_SECRET#${SHARE_TOKEN_SECRET}#g" \
     -e "s#CHANGE_THIS_REFRESH_SECRET#${JWT_REFRESH_SECRET}#g" \
-    -e "s#http://localhost:4321#${DOMAIN}#g" \
-    -e "s#CHANGE_THIS_ADMIN_EMAIL#${ADMIN_EMAIL}#g" \
-    -e "s#CHANGE_THIS_ADMIN_PASSWORD#${ADMIN_PASSWORD}#g" \
-    -e "s#Environment=ADMIN_NAME=Admin#Environment=ADMIN_NAME=${ADMIN_NAME}#g" \
+    -e "s#CHANGE_THIS_ADMIN_EMAIL#$(sed_escape "$ADMIN_EMAIL")#g" \
+    -e "s#CHANGE_THIS_ADMIN_PASSWORD#$(sed_escape "$ADMIN_PASSWORD")#g" \
+    -e "s#Environment=ADMIN_NAME=Admin#Environment=\"ADMIN_NAME=$(sed_escape "$ADMIN_NAME")\"#g" \
     -e "s#4321:4321#${APP_PORT}:4321#g" \
     vitransfer-app.container
 echo "✅ Configured vitransfer-app.container"
@@ -124,7 +144,6 @@ JWT_SECRET=${JWT_SECRET}
 JWT_REFRESH_SECRET=${JWT_REFRESH_SECRET}
 SHARE_TOKEN_SECRET=${SHARE_TOKEN_SECRET}
 
-DOMAIN=${DOMAIN}
 ADMIN_EMAIL=${ADMIN_EMAIL}
 ADMIN_PASSWORD=${ADMIN_PASSWORD}
 ADMIN_NAME=${ADMIN_NAME}
@@ -140,16 +159,7 @@ echo "⚠️  IMPORTANT: Keep this file secure! It contains all your passwords."
 echo ""
 echo "📦 Next steps:"
 echo "  1. Review the configured *.container files"
-echo "  2. Copy files to systemd directory:"
-echo "     sudo cp *.container *.volume *.network /etc/containers/systemd/"
-echo "  3. Reload systemd:"
-echo "     sudo systemctl daemon-reload"
-echo "  4. Pull the image:"
-echo "     podman pull docker.io/mansivisuals/vitransfer:latest"
-echo "  5. Start services:"
-echo "     sudo systemctl start vitransfer-postgres.service"
-echo "     sudo systemctl start vitransfer-redis.service"
-echo "     sudo systemctl start vitransfer-app.service"
-echo "     sudo systemctl start vitransfer-worker.service"
+echo "  2. Install them and pull the image:"
+echo "     ./install.sh"
 echo ""
 echo "🎉 Done!"

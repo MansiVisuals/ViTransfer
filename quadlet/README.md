@@ -30,10 +30,10 @@ Generate secure secrets for your deployment:
 
 ```bash
 # PostgreSQL password
-export POSTGRES_PASSWORD=$(openssl rand -base64 32)
+export POSTGRES_PASSWORD=$(openssl rand -hex 32)
 
 # Redis password
-export REDIS_PASSWORD=$(openssl rand -base64 32)
+export REDIS_PASSWORD=$(openssl rand -hex 32)
 
 # Encryption key (64 characters)
 export ENCRYPTION_KEY=$(openssl rand -hex 32)
@@ -42,8 +42,6 @@ export ENCRYPTION_KEY=$(openssl rand -hex 32)
 export JWT_SECRET=$(openssl rand -hex 32)
 export JWT_REFRESH_SECRET=$(openssl rand -hex 32)
 export SHARE_TOKEN_SECRET=$(openssl rand -hex 32)
-# Optional: Cloudflare tunnel deployments
-# export CLOUDFLARE_TUNNEL=true
 
 # Print them (save these securely!)
 echo "POSTGRES_PASSWORD=${POSTGRES_PASSWORD}"
@@ -73,7 +71,7 @@ Edit each `.container` file and replace the placeholder values:
 - `CHANGE_THIS_SHARE_SECRET` → Share token secret
 - Set your **App Domain** in Admin Settings after first login (used for email links and Passkey auth)
 - `CHANGE_THIS_ADMIN_EMAIL` → Your admin email (REQUIRED - valid email format)
-- `CHANGE_THIS_ADMIN_PASSWORD` → Your admin password (REQUIRED - min 8 characters)
+- `CHANGE_THIS_ADMIN_PASSWORD` → Your admin password (REQUIRED - min 12 characters with uppercase, lowercase, number and special character)
 - `ADMIN_NAME` → Admin display name (Optional, defaults to "Admin")
 
 **vitransfer-worker.container:**
@@ -292,9 +290,8 @@ sudo systemctl restart vitransfer-*.service
 # Check what's using port 4321
 sudo ss -tlnp | grep 4321
 
-# Change port in vitransfer-app.container:
+# Change port in vitransfer-app.container (the container port stays 4321):
 # PublishPort=5000:4321
-# Environment=APP_PORT=4321  (container internal port stays 4321)
 ```
 
 ### Database Connection Issues

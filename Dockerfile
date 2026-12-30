@@ -14,7 +14,7 @@ ARG BUILDPLATFORM
 # Install system dependencies + patch known CVEs
 RUN apk update && apk upgrade --no-cache && \
     apk add --no-cache \
-        openssl openssl-dev \
+        openssl \
         ffmpeg ffmpeg-libs fontconfig ttf-dejavu \
         libraw-tools \
         bash curl ca-certificates shadow su-exec \
@@ -22,7 +22,8 @@ RUN apk update && apk upgrade --no-cache && \
     && npm install -g npm@latest \
     && npm cache clean --force \
     && ffmpeg -version \
-    && command -v simple_dcraw dcraw_emu
+    && command -v simple_dcraw dcraw_emu \
+    && test -f /usr/share/fonts/dejavu/DejaVuSans.ttf
 
 # === Dependencies ===
 FROM base AS deps
@@ -59,7 +60,8 @@ ARG APP_VERSION
 ENV NEXT_PUBLIC_APP_VERSION=${APP_VERSION}
 ENV SKIP_ENV_VALIDATION=1
 ENV NEXT_PHASE=phase-production-build
-RUN npm run build
+# The build cache is only useful to a later build, not to the running app
+RUN npm run build && rm -rf .next/cache
 
 # === Production ===
 FROM base AS runner
@@ -105,7 +107,6 @@ COPY --from=builder --link /app/src ./src
 COPY --from=builder --link /app/package.json ./package.json
 COPY --from=builder --link /app/tsconfig.json ./tsconfig.json
 COPY --from=builder --link /app/next.config.js ./next.config.js
-COPY --from=builder --link /app/worker.mjs ./worker.mjs
 COPY --link --chmod=0755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY --link previewlut.cube /usr/share/ffmpeg/previewlut.cube
 

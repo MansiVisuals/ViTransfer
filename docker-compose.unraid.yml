@@ -75,6 +75,11 @@ services:
       S3_REGION: ${S3_REGION:-us-east-1}
       S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
       S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      # Optional tuning, see the Configuration wiki page (empty = default)
+      REDIS_DB: ${REDIS_DB:-}
+      S3_SERVER_MULTIPART_CONCURRENCY: ${S3_SERVER_MULTIPART_CONCURRENCY:-}
+      TRANSFER_STREAM_HWM_MB: ${TRANSFER_STREAM_HWM_MB:-}
+      TRANSFER_STREAM_CHUNK_MB: ${TRANSFER_STREAM_CHUNK_MB:-}
     ports:
       - "${APP_PORT:-4321}:4321"
     volumes:
@@ -124,6 +129,14 @@ services:
       S3_REGION: ${S3_REGION:-us-east-1}
       S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
       S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      # Optional tuning, see the Configuration wiki page (empty = default)
+      REDIS_DB: ${REDIS_DB:-}
+      S3_SERVER_MULTIPART_CONCURRENCY: ${S3_SERVER_MULTIPART_CONCURRENCY:-}
+      CPU_THREADS: ${CPU_THREADS:-}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-}
+      FFMPEG_THREADS_PER_JOB: ${FFMPEG_THREADS_PER_JOB:-}
+      FFMPEG_PRESET: ${FFMPEG_PRESET:-}
+      DEBUG_EXTERNAL_NOTIFICATIONS: ${DEBUG_EXTERNAL_NOTIFICATIONS:-}
     volumes:
       - /mnt/user/appdata/vitransfer/uploads:/app/uploads
     networks:
@@ -131,7 +144,8 @@ services:
     security_opt:
       - no-new-privileges:true
     healthcheck:
-      test: ["CMD-SHELL", "ps aux | grep -v grep | grep -q 'npm run worker' || exit 1"]
+      # Fails when the worker has stopped refreshing its heartbeat file
+      test: ["CMD-SHELL", "node -e \"const fs=require('fs');let m;try{m=fs.statSync('/tmp/vitransfer/worker-heartbeat').mtimeMs}catch{process.exit(0)}process.exit(Date.now()-m<120000?0:1)\""]
       interval: 30s
       timeout: 10s
       retries: 3

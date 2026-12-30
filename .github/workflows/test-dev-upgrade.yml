@@ -31,9 +31,15 @@ jobs:
 
       - name: Determine versions
         id: versions
+        env:
+          INPUT_FROM_VERSION: ${{ github.event.inputs.from_version }}
         run: |
           VERSION=$(cat VERSION | tr -d '\n\r')
-          FROM_VERSION="${{ github.event.inputs.from_version || 'latest' }}"
+          FROM_VERSION="${INPUT_FROM_VERSION:-latest}"
+          if [[ ! "$FROM_VERSION" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "Invalid from_version" >&2
+            exit 1
+          fi
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "from_version=$FROM_VERSION" >> $GITHUB_OUTPUT
 

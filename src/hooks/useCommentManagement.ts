@@ -1,8 +1,8 @@
 'use client'
 
 import { useState, useEffect, useRef, useCallback } from 'react'
+import { useTranslations } from 'next-intl'
 import { Comment, Video, Prisma } from '@prisma/client'
-import { useRouter } from 'next/navigation'
 import { apiPost, apiDelete } from '@/lib/api-client'
 import { secondsToTimecode, timecodeToSeconds } from '@/lib/timecode'
 import { AnnotationData } from '@/types/annotations'
@@ -25,11 +25,9 @@ interface UseCommentManagementProps {
   projectId: string
   initialComments: CommentWithReplies[]
   videos: Video[]
-  clientEmail?: string
   isPasswordProtected: boolean
   adminUser?: any
   recipients: Array<{ id: string; name: string | null; email: string | null }>
-  clientName: string
   restrictToLatestVersion: boolean
   shareToken?: string | null
   useAdminAuth?: boolean
@@ -40,23 +38,19 @@ export function useCommentManagement({
   projectId,
   initialComments,
   videos,
-  clientEmail,
   isPasswordProtected,
   adminUser = null,
   recipients,
-  clientName: _clientName,
   restrictToLatestVersion,
   shareToken = null,
   useAdminAuth = false,
   authenticatedEmail = null,
 }: UseCommentManagementProps) {
-  const router = useRouter()
-
+  const t = useTranslations('comments')
   const [optimisticComments, setOptimisticComments] = useState<CommentWithReplies[]>([])
   const [newComment, setNewComment] = useState('')
   const [selectedTimestamp, setSelectedTimestamp] = useState<number | null>(null) // Internal: still use seconds for video player integration
   const [selectedVideoId, setSelectedVideoId] = useState<string | null>(null)
-  const [loading, setLoading] = useState(false)
   const [hasAutoFilledTimestamp, setHasAutoFilledTimestamp] = useState(false)
   const [replyingToCommentId, setReplyingToCommentId] = useState<string | null>(null)
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([])
@@ -96,7 +90,7 @@ export function useCommentManagement({
   }, [authenticatedEmail, recipients, projectId])
 
   const storageKey = `comment-name-${projectId}`
-  const loadPersistedName = () => {
+  const [persistedName] = useState(() => {
     if (typeof window === 'undefined') return null
     try {
       const stored = localStorage.getItem(storageKey)
@@ -104,9 +98,7 @@ export function useCommentManagement({
     } catch {
       return null
     }
-  }
-
-  const persistedName = loadPersistedName()
+  })
   const [authorName, setAuthorName] = useState(persistedName?.authorName || '')
   const [nameSource, setNameSource] = useState<'recipient' | 'custom' | 'none'>(persistedName?.nameSource || 'none')
   const [selectedRecipientId, setSelectedRecipientId] = useState(persistedName?.selectedRecipientId || '')
@@ -199,26 +191,19 @@ export function useCommentManagement({
     previousVideoIdRef.current = selectedVideoId
   }, [selectedVideoId, pendingAttachments, cleanupAttachmentAsset])
 
-  // Sync with video player if available (share page with player)
-  // Reduced from 1s to 5s to prevent UI lag during heavy interaction
+  // Ask the player for its selected video: videoChanged only reports later switches
   useEffect(() => {
-    const syncCurrentVideo = () => {
-      window.dispatchEvent(
-        new CustomEvent('getSelectedVideoId', {
-          detail: {
-            callback: (videoId: string) => {
-              if (videoId && videoId !== selectedVideoId) {
-                setSelectedVideoId(videoId)
-              }
-            },
+    window.dispatchEvent(
+      new CustomEvent('getSelectedVideoId', {
+        detail: {
+          callback: (videoId: string) => {
+            if (videoId && videoId !== selectedVideoId) {
+              setSelectedVideoId(videoId)
+            }
           },
-        })
-      )
-    }
-
-    syncCurrentVideo()
-    const interval = setInterval(syncCurrentVideo, 5000)
-    return () => clearInterval(interval)
+        },
+      })
+    )
   }, [selectedVideoId])
 
   // Listen for immediate video changes from VideoPlayer
@@ -235,35 +220,6 @@ export function useCommentManagement({
       window.removeEventListener('videoChanged', handleVideoChange as EventListener)
     }
   }, [selectedVideoId])
-
-  // Listen for video selection from admin page (message icon clicks)
-  useEffect(() => {
-    const handleSelectVideo = (e: CustomEvent) => {
-      const { videoId } = e.detail
-      if (videoId) {
-        setSelectedVideoId(videoId)
-      }
-    }
-
-    window.addEventListener('selectVideoForComments', handleSelectVideo as EventListener)
-    return () => {
-      window.removeEventListener('selectVideoForComments', handleSelectVideo as EventListener)
-    }
-  }, [])
-
-  // Listen for add comment events from video player
-  useEffect(() => {
-    const handleAddComment = (e: CustomEvent) => {
-      setSelectedVideoId(e.detail.videoId)
-      setSelectedTimestamp(e.detail.timestamp)
-      setHasAutoFilledTimestamp(true)
-    }
-
-    window.addEventListener('addComment', handleAddComment as EventListener)
-    return () => {
-      window.removeEventListener('addComment', handleAddComment as EventListener)
-    }
-  }, [])
 
   // Shared helper: capture a timestamp + video for the comment input
   const captureTimestamp = useCallback((time: number, videoId: string) => {
@@ -330,28 +286,26 @@ export function useCommentManagement({
     }
   }
 
-  const handleSubmitComment = async () => {
+  const handleSubmitComment = () => {
     const attachmentsForVideo = pendingAttachments.filter(a => a.videoId === selectedVideoId)
     const hasAttachments = attachmentsForVideo.length > 0
     const hasAnnotations = !!pendingAnnotation
 
     if (!newComment.trim() && !hasAttachments && !hasAnnotations) return
 
-    if (loading) return
-
     if (!selectedVideoId) {
-      alert('Please select a video before commenting.')
+      alert(t('selectVideoFirst'))
       return
     }
 
     if (useAdminAuth && !adminUser) {
-      alert('Admin session not loaded yet. Please wait a moment and try again.')
+      alert(t('adminSessionNotLoaded'))
       return
     }
 
     // Prevent anonymous comments when named recipients are available
     if (!useAdminAuth && isPasswordProtected && namedRecipients.length > 0 && nameSource === 'none') {
-      alert('Please select your name from the dropdown or choose "Custom Name" before commenting.')
+      alert(t('selectNameFirst'))
       return
     }
 
@@ -363,12 +317,10 @@ export function useCommentManagement({
       const latestVideoVersion = videos.length > 0 ? Math.max(...videos.map(v => v.version)) : null
       const selectedVideo = videos.find(v => v.id === validatedVideoId)
       if (selectedVideo && selectedVideo.version !== latestVideoVersion) {
-        alert('Comments are only allowed on the latest version of this project.')
+        alert(t('latestVersionOnly'))
         return
       }
     }
-
-    setLoading(true)
 
     let commentContent = newComment
     if (!commentContent.trim() && hasAttachments) {
@@ -396,7 +348,7 @@ export function useCommentManagement({
       authorName: isInternalComment
         ? (adminUser!.name || 'Admin')
         : (isPasswordProtected ? authorName : 'Client'),
-      authorEmail: isInternalComment ? null : (clientEmail || null),
+      authorEmail: null,
       isInternal: isInternalComment,
       createdAt: new Date(),
       updatedAt: new Date(),
@@ -407,9 +359,14 @@ export function useCommentManagement({
 
     setOptimisticComments(prev => [...prev, optimisticComment])
 
+    // The draft as typed, put back if the request fails
+    const commentText = newComment
     const commentTimestamp = selectedTimestamp
+    const commentHadAutoFilledTimestamp = hasAutoFilledTimestamp
     const commentVideoId = validatedVideoId
     const commentParentId = replyingToCommentId
+    const commentAnnotation = pendingAnnotation
+    const commentTimecodeEnd = selectedTimecodeEnd
     setNewComment('')
     setSelectedTimestamp(null)
     // Keep selectedVideoId so user can post multiple comments
@@ -421,101 +378,81 @@ export function useCommentManagement({
     const commentAssetIds = attachmentsForComment.map(a => a.assetId)
     setPendingAttachments(prev => prev.filter(a => !commentAssetIds.includes(a.assetId)))
 
-    try {
-      // Convert timestamp to timecode for API
-      const commentVideo = videos.find(v => v.id === commentVideoId)
-      const fps = commentVideo?.fps || 24
-      const commentTimecode = commentTimestamp !== null ? secondsToTimecode(commentTimestamp, fps) : '00:00:00:00'
-
-      const requestBody: any = {
-        projectId,
-        videoId: commentVideoId,
-        timecode: commentTimecode,
-        content: commentContent,
-        isInternal: isInternalComment,
-      }
-
-      if (pendingAnnotation) {
-        requestBody.annotations = pendingAnnotation
-      }
-      if (selectedTimecodeEnd) {
-        requestBody.timecodeEnd = selectedTimecodeEnd
-      }
-
-      if (isInternalComment) {
-        requestBody.authorName = adminUser!.name || 'Admin'
-      } else {
-        if (authorName) requestBody.authorName = authorName
-        if (clientEmail) requestBody.authorEmail = clientEmail
-        if (nameSource === 'recipient' && selectedRecipientId) {
-          requestBody.recipientId = selectedRecipientId
-        }
-      }
-
-      if (commentParentId) {
-        requestBody.parentId = commentParentId
-      }
-
-      if (commentAssetIds.length > 0) {
-        requestBody.assetIds = commentAssetIds
-      }
-
-      const submitPromise = shareToken
-        ? fetch('/api/comments', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${shareToken}`,
-            },
-            body: JSON.stringify(requestBody),
-          }).then(async response => {
-            if (!response.ok) {
-              const err = await response.json().catch(() => ({}))
-              throw new Error(err.error || 'Failed to submit comment')
-            }
-            return response.json() // Return the updated comments list
-          })
-        : useAdminAuth
-        ? apiPost('/api/comments', requestBody)
-        : Promise.reject(new Error('Authentication required to submit comment'))
-
-      submitPromise
-        .then((updatedComments) => {
-          setOptimisticComments(prev => prev.filter(c => c.id !== optimisticComment.id))
-
-          router.refresh()
-
-          window.dispatchEvent(new CustomEvent('commentPosted', {
-            detail: { comments: updatedComments }
-          }))
-        })
-        .catch((error) => {
-          setOptimisticComments(prev => prev.filter(c => c.id !== optimisticComment.id))
-          setNewComment(commentContent)
-          setSelectedTimestamp(commentTimestamp)
-          setSelectedVideoId(commentVideoId)
-          setAttachmentError(error instanceof Error ? error.message : 'Failed to submit comment')
-          setPendingAttachments(prev => {
-            const existingIds = new Set(prev.map(a => a.assetId))
-            const toRestore = attachmentsForComment.filter(a => !existingIds.has(a.assetId))
-            return toRestore.length > 0 ? [...prev, ...toRestore] : prev
-          })
-        })
-
-    } catch (error) {
-      setOptimisticComments(prev => prev.filter(c => c.id !== optimisticComment.id))
-      setNewComment(commentContent)
-      setSelectedTimestamp(commentTimestamp)
-      setSelectedVideoId(commentVideoId)
-      setAttachmentError(error instanceof Error ? error.message : 'Failed to submit comment')
-      setPendingAttachments(prev => {
-        const existingIds = new Set(prev.map(a => a.assetId))
-        const toRestore = attachmentsForComment.filter(a => !existingIds.has(a.assetId))
-        return toRestore.length > 0 ? [...prev, ...toRestore] : prev
-      })
-    } finally {
-      setLoading(false)
+    const requestBody: any = {
+      projectId,
+      videoId: commentVideoId,
+      timecode,
+      content: commentContent,
+      isInternal: isInternalComment,
     }
+
+    if (commentAnnotation) {
+      requestBody.annotations = commentAnnotation
+    }
+    if (commentTimecodeEnd) {
+      requestBody.timecodeEnd = commentTimecodeEnd
+    }
+
+    if (isInternalComment) {
+      requestBody.authorName = adminUser!.name || 'Admin'
+    } else {
+      if (authorName) requestBody.authorName = authorName
+      if (nameSource === 'recipient' && selectedRecipientId) {
+        requestBody.recipientId = selectedRecipientId
+      }
+    }
+
+    if (commentParentId) {
+      requestBody.parentId = commentParentId
+    }
+
+    if (commentAssetIds.length > 0) {
+      requestBody.assetIds = commentAssetIds
+    }
+
+    const submitPromise = shareToken
+      ? fetch('/api/comments', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${shareToken}`,
+          },
+          body: JSON.stringify(requestBody),
+        }).then(async response => {
+          if (!response.ok) {
+            const err = await response.json().catch(() => ({}))
+            throw new Error(err.error || 'Failed to submit comment')
+          }
+          return response.json() // Return the updated comments list
+        })
+      : useAdminAuth
+      ? apiPost('/api/comments', requestBody)
+      : Promise.reject(new Error('Authentication required to submit comment'))
+
+    submitPromise
+      .then((updatedComments) => {
+        setOptimisticComments(prev => prev.filter(c => c.id !== optimisticComment.id))
+
+        window.dispatchEvent(new CustomEvent('commentPosted', {
+          detail: { comments: updatedComments }
+        }))
+      })
+      .catch((error) => {
+        setOptimisticComments(prev => prev.filter(c => c.id !== optimisticComment.id))
+        setNewComment(commentText)
+        setSelectedTimestamp(commentTimestamp)
+        setHasAutoFilledTimestamp(commentHadAutoFilledTimestamp)
+        setSelectedVideoId(commentVideoId)
+        setReplyingToCommentId(commentParentId)
+        setPendingAnnotation(commentAnnotation)
+        setSelectedTimecodeEnd(commentTimecodeEnd)
+        setAttachmentError(error instanceof Error ? error.message : 'Failed to submit comment')
+        setPendingAttachments(prev => {
+          const existingIds = new Set(prev.map(a => a.assetId))
+          const toRestore = attachmentsForComment.filter(a => !existingIds.has(a.assetId))
+          return toRestore.length > 0 ? [...prev, ...toRestore] : prev
+        })
+      })
   }
 
   const handleReply = (commentId: string, videoId: string) => {
@@ -564,37 +501,20 @@ export function useCommentManagement({
     }
   }
 
+  // Admin view only: the delete endpoint takes an admin session
   const handleDeleteComment = async (commentId: string) => {
-    if (!(useAdminAuth || adminUser)) {
-      alert('Only admins can delete comments')
-      return
-    }
+    if (!useAdminAuth) return
 
-    if (!confirm('Are you sure you want to delete this comment? This action cannot be undone.')) {
+    if (!confirm(t('deleteCommentConfirm'))) {
       return
     }
 
     try {
-      if (shareToken) {
-        const response = await fetch(`/api/comments/${commentId}`, {
-          method: 'DELETE',
-          headers: {
-            Authorization: `Bearer ${shareToken}`,
-          },
-        })
-        if (!response.ok) {
-          const err = await response.json().catch(() => ({}))
-          throw new Error(err.error || 'Failed to delete comment')
-        }
-      } else if (useAdminAuth) {
-        await apiDelete(`/api/comments/${commentId}`)
-      } else {
-        throw new Error('Authentication required to delete comment')
-      }
-
+      await apiDelete(`/api/comments/${commentId}`)
       window.dispatchEvent(new CustomEvent('commentDeleted'))
     } catch (error) {
-      alert(`Failed to delete comment: ${error instanceof Error ? error.message : 'Unknown error'}`)
+      const detail = error instanceof Error && error.message ? `: ${error.message}` : ''
+      alert(`${t('failedToDeleteComment')}${detail}`)
     }
   }
 
@@ -685,7 +605,6 @@ export function useCommentManagement({
     selectedTimecodeEnd,
     selectedVideoId,
     selectedVideoFps,
-    loading,
     replyingToCommentId,
     authorName,
     nameSource,

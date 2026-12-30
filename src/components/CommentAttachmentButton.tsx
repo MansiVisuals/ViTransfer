@@ -25,6 +25,7 @@ import { useS3MultipartUpload } from '@/hooks/useS3MultipartUpload'
 import { useStorageProvider } from '@/components/StorageConfigProvider'
 import { formatFileSize } from '@/lib/utils'
 import { ALL_ALLOWED_EXTENSIONS, ACCEPTED_FILE_INPUT } from '@/lib/asset-validation'
+import { randomId } from '@/lib/random-id'
 
 interface PendingAttachment {
   assetId: string
@@ -40,7 +41,6 @@ interface CommentAttachmentButtonProps {
   shareToken: string | null
   onAttachmentAdded: (attachment: PendingAttachment) => void
   onUploadError?: (message: string | null) => void
-  disabled?: boolean
   maxFiles?: number
 }
 
@@ -51,14 +51,11 @@ interface FileUploadItem {
   progress: number
   error?: string
   assetId?: string
-  tusUpload?: tus.Upload
 }
 
 const DEFAULT_MAX_FILES = 10
 
 const ALLOWED_EXTENSIONS = new Set(ALL_ALLOWED_EXTENSIONS)
-
-const ALLOWED_TYPES_DISPLAY = 'Images, audio, video, documents, subtitles, project files, and archives'
 
 function getFileExtension(filename: string): string {
   const lastDot = filename.lastIndexOf('.')
@@ -79,7 +76,6 @@ export default function CommentAttachmentButton({
   shareToken,
   onAttachmentAdded,
   onUploadError,
-  disabled = false,
   maxFiles: maxFilesProp,
 }: CommentAttachmentButtonProps) {
   const t = useTranslations('comments')
@@ -98,6 +94,7 @@ export default function CommentAttachmentButton({
   const storageProvider = useStorageProvider()
 
   const allDone = items.length > 0 && items.every((i) => i.status === 'completed' || i.status === 'error')
+  const allCompleted = items.length > 0 && items.every((i) => i.status === 'completed')
   const hasFiles = items.length > 0
   const atLimit = items.length >= MAX_FILES
 
@@ -109,7 +106,7 @@ export default function CommentAttachmentButton({
       const newItems: FileUploadItem[] = newFiles.map((file) => {
         const error = validateFile(file)
         return {
-          id: crypto.randomUUID(),
+          id: randomId(),
           file,
           status: error ? 'error' as const : 'pending' as const,
           progress: 0,
@@ -158,7 +155,6 @@ export default function CommentAttachmentButton({
         body: JSON.stringify({
           fileName: item.file.name,
           fileSize: item.file.size,
-          category: undefined,
         }),
       })
 
@@ -352,9 +348,7 @@ export default function CommentAttachmentButton({
   }
 
   const handleOpenChange = (next: boolean) => {
-    if (!next && isUploading) {
-      // Allow closing during upload — uploads continue in background via refs
-    }
+    // Closing during an upload is allowed: it continues in the background via refs
     setOpen(next)
     if (!next && !uploadingRef.current) {
       // Abort any remaining uploads
@@ -407,7 +401,6 @@ export default function CommentAttachmentButton({
         variant="outline"
         size="icon"
         onClick={() => setOpen(true)}
-        disabled={disabled}
         className="h-8 w-8 flex-shrink-0"
         title={t('attachFiles')}
       >
@@ -466,7 +459,7 @@ export default function CommentAttachmentButton({
             </p>
           )}
 
-          {allDone && (
+          {allCompleted && (
             <p className="text-sm text-green-600 dark:text-green-400 flex items-center gap-2">
               <CheckCircle2 className="w-4 h-4" />
               {t('allFilesUploaded')}

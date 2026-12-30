@@ -33,6 +33,70 @@ const DAY_KEYS = [
   { value: 6, key: 'saturday', shortKey: 'sat' },
 ]
 
+const TYPED_TIME_PATTERN = /^([0-1]?[0-9]|2[0-3]):?[0-5]?[0-9]?$/
+const TIME_PATTERN = /^([0-1][0-9]|2[0-3]):[0-5][0-9]$/
+
+/** Completes a partly typed time ("9", "9:3", "930", "12:") to HH:MM; null when it is not a time. */
+function normalizeTime(value: string): string | null {
+  const typed = value.trim()
+  if (!typed) return null
+
+  let hours: string
+  let minutes: string
+  if (typed.includes(':')) {
+    ;[hours, minutes = ''] = typed.split(':')
+  } else if (typed.length <= 2 && Number(typed) <= 23) {
+    hours = typed
+    minutes = ''
+  } else if (typed.length === 4 || (typed.length === 3 && Number(typed.slice(1)) > 59)) {
+    hours = typed.slice(0, 2)
+    minutes = typed.slice(2)
+  } else {
+    hours = typed.slice(0, 1)
+    minutes = typed.slice(1)
+  }
+
+  if (minutes.length === 1) {
+    minutes = Number(minutes) > 5 ? `0${minutes}` : `${minutes}0`
+  }
+
+  const normalized = `${hours.padStart(2, '0')}:${minutes || '00'}`
+  return TIME_PATTERN.test(normalized) ? normalized : null
+}
+
+function ScheduleTimeField({ time, onTimeChange }: { time: string; onTimeChange: (time: string) => void }) {
+  const t = useTranslations('settings.schedule')
+
+  return (
+    <>
+      <Label htmlFor="time" className="text-sm font-medium">{t('sendTime')}</Label>
+      <Input
+        type="text"
+        id="time"
+        value={time}
+        onChange={(e) => {
+          const value = e.target.value
+          if (value === '' || TYPED_TIME_PATTERN.test(value)) {
+            onTimeChange(value)
+          }
+        }}
+        onBlur={(e) => {
+          const normalized = normalizeTime(e.target.value)
+          if (normalized && normalized !== e.target.value) {
+            onTimeChange(normalized)
+          }
+        }}
+        placeholder="16:00"
+        maxLength={5}
+        className="font-mono text-base"
+      />
+      <p className="text-xs text-muted-foreground">
+        {t('sendTimeHint')}
+      </p>
+    </>
+  )
+}
+
 export function ScheduleSelector({
   schedule,
   time,
@@ -95,37 +159,7 @@ export function ScheduleSelector({
       {/* Daily Time Picker */}
       {schedule === 'DAILY' && (
         <div className="space-y-2 pt-2">
-          <Label htmlFor="time" className="text-sm font-medium">{t('sendTime')}</Label>
-          <Input
-            type="text"
-            id="time"
-            value={time}
-            onChange={(e) => {
-              const value = e.target.value
-              if (value === '' || /^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$/.test(value)) {
-                onTimeChange(value)
-              } else if (/^([0-1]?[0-9]|2[0-3]):?[0-5]?[0-9]?$/.test(value)) {
-                onTimeChange(value)
-              }
-            }}
-            onBlur={(e) => {
-              const value = e.target.value
-              if (value && !value.includes(':')) {
-                if (value.length === 1 || value.length === 2) {
-                  onTimeChange(value.padStart(2, '0') + ':00')
-                }
-              } else if (value && value.split(':')[1]?.length === 1) {
-                const [h, m] = value.split(':')
-                onTimeChange(h.padStart(2, '0') + ':' + m + '0')
-              }
-            }}
-            placeholder="16:00"
-            maxLength={5}
-            className="font-mono text-base"
-          />
-          <p className="text-xs text-muted-foreground">
-            {t('sendTimeHint')}
-          </p>
+          <ScheduleTimeField time={time} onTimeChange={onTimeChange} />
         </div>
       )}
 
@@ -155,37 +189,7 @@ export function ScheduleSelector({
           </div>
 
           <div className="space-y-2">
-            <Label htmlFor="time" className="text-sm font-medium">{t('sendTime')}</Label>
-            <Input
-              type="text"
-              id="time"
-              value={time}
-              onChange={(e) => {
-                const value = e.target.value
-                if (value === '' || /^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$/.test(value)) {
-                  onTimeChange(value)
-                } else if (/^([0-1]?[0-9]|2[0-3]):?[0-5]?[0-9]?$/.test(value)) {
-                  onTimeChange(value)
-                }
-              }}
-              onBlur={(e) => {
-                const value = e.target.value
-                if (value && !value.includes(':')) {
-                  if (value.length === 1 || value.length === 2) {
-                    onTimeChange(value.padStart(2, '0') + ':00')
-                  }
-                } else if (value && value.split(':')[1]?.length === 1) {
-                  const [h, m] = value.split(':')
-                  onTimeChange(h.padStart(2, '0') + ':' + m + '0')
-                }
-              }}
-              placeholder="16:00"
-              maxLength={5}
-              className="font-mono text-base"
-            />
-            <p className="text-xs text-muted-foreground">
-              {t('sendTimeHint')}
-            </p>
+            <ScheduleTimeField time={time} onTimeChange={onTimeChange} />
           </div>
         </div>
       )}

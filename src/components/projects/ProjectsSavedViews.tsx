@@ -83,7 +83,9 @@ export default function ProjectsSavedViews({
           </button>
           <button
             type="button"
-            onClick={() => onDelete(v.id)}
+            onClick={() => {
+              if (confirm(t('deleteSavedViewConfirm', { name: v.name }))) onDelete(v.id)
+            }}
             className={cn(
               'pr-2 py-1 hover:opacity-70',
               activeViewId === v.id ? '' : 'text-muted-foreground'

@@ -20,8 +20,17 @@ import { useTranslations } from 'next-intl'
 const MAX_TOKEN_FETCH_ATTEMPTS = 2
 const TOKEN_FETCH_RETRY_BASE_MS = 120
 const TOKEN_FETCH_RETRY_MAX_MS = 400
+// Stream tokens end with the client session timeout, which can be one minute
+const TOKEN_CACHE_MAX_AGE_MS = 60 * 1000
 
-type TokenFetchTelemetryEvent = 'first-attempt-failure' | 'retry-success' | 'retry-failure'
+type StreamQuality = '720p' | '1080p' | '2160p'
+
+// Same order the player falls back in
+const STREAM_QUALITY_ORDER: Record<StreamQuality, StreamQuality[]> = {
+  '720p': ['720p', '1080p', '2160p'],
+  '1080p': ['1080p', '720p', '2160p'],
+  '2160p': ['2160p', '1080p', '720p'],
+}
 
 export default function AdminSharePage() {
   const t = useTranslations('projects')
@@ -34,22 +43,22 @@ export default function AdminSharePage() {
   const id = params?.id as string
 
   // Parse URL parameters for video seeking (same as public share page)
-  const urlTimestamp = searchParams?.get('t') ? parseFloat(searchParams.get('t')!) : null
+  const parsedTimestamp = parseFloat(searchParams?.get('t') || '')
+  const urlTimestamp = Number.isFinite(parsedTimestamp) && parsedTimestamp >= 0 ? parsedTimestamp : null
   const urlVideoName = searchParams?.get('video') || null
   const urlVersion = searchParams?.get('version') ? parseInt(searchParams.get('version')!, 10) : null
   const urlFocusCommentId = searchParams?.get('comment') || null
 
   const [focusCommentId, setFocusCommentId] = useState<string | null>(urlFocusCommentId)
+  const [focusRequest, setFocusRequest] = useState(0)
   const [project, setProject] = useState<any>(null)
   const [comments, setComments] = useState<any[]>([])
-  const [_commentsLoading, setCommentsLoading] = useState(false)
   const [loading, setLoading] = useState(true)
-  const [_companyName, setCompanyName] = useState('Studio')
   const [viewMode, setViewMode] = useState<ShareViewMode>('grid')
   const [albumCount, setAlbumCount] = useState(0)
 
   useEffect(() => { setViewMode(loadShareViewMode()) }, [])
-  const [defaultQuality, setDefaultQuality] = useState<'720p' | '1080p' | '2160p'>('720p')
+  const [defaultQuality, setDefaultQuality] = useState<StreamQuality>('720p')
   const [activeVideoName, setActiveVideoName] = useState<string>('')
   const [activeVideos, setActiveVideos] = useState<any[]>([])
   const [activeVideosRaw, setActiveVideosRaw] = useState<any[]>([])
@@ -61,40 +70,9 @@ export default function AdminSharePage() {
   const [viewState, setViewState] = useState<'grid' | 'player' | 'gallery'>('grid')
   const [thumbnailsByName, setThumbnailsByName] = useState<Map<string, string>>(new Map())
   const [thumbnailsLoading, setThumbnailsLoading] = useState(true)
-  const tokenCacheRef = useRef<Map<string, any>>(new Map())
+  const tokenCacheRef = useRef<Map<string, { tokenized: any; cachedAt: number }>>(new Map())
   const [sessionId] = useState<string>(() => `admin:${Date.now()}`)
-  const sessionIdRef = useRef<string>(sessionId)
   const inFlightTokenRequestsRef = useRef<Map<string, Promise<string>>>(new Map())
-  const tokenFetchTelemetryRef = useRef({
-    firstAttemptFailures: 0,
-    retrySuccesses: 0,
-    retryFailures: 0,
-  })
-
-  const emitTokenFetchTelemetry = useCallback((
-    event: TokenFetchTelemetryEvent,
-    meta: { videoId: string; quality: string; attempts: number }
-  ) => {
-    const counters = tokenFetchTelemetryRef.current
-    if (event === 'first-attempt-failure') counters.firstAttemptFailures += 1
-    if (event === 'retry-success') counters.retrySuccesses += 1
-    if (event === 'retry-failure') counters.retryFailures += 1
-
-    const detail = {
-      event,
-      ...meta,
-      counters: { ...counters },
-      timestamp: Date.now(),
-    }
-
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('adminShareTokenFetchTelemetry', { detail }))
-    }
-
-    if (process.env.NODE_ENV !== 'production') {
-      console.debug('admin-share-token-fetch', detail)
-    }
-  }, [])
 
   const waitForTokenRetry = useCallback(async (attempt: number) => {
     const exponentialDelay = Math.min(
@@ -127,23 +105,14 @@ export default function AdminSharePage() {
       for (let attempt = 1; attempt <= MAX_TOKEN_FETCH_ATTEMPTS; attempt += 1) {
         const tokenValue = await fetchAdminVideoToken(videoId, quality, sessionId)
         if (tokenValue) {
-          if (attempt > 1) {
-            emitTokenFetchTelemetry('retry-success', { videoId, quality, attempts: attempt })
-          }
           return tokenValue
         }
 
-        if (attempt === 1) {
-          emitTokenFetchTelemetry('first-attempt-failure', { videoId, quality, attempts: attempt })
+        if (attempt < MAX_TOKEN_FETCH_ATTEMPTS) {
           await waitForTokenRetry(attempt)
         }
       }
 
-      emitTokenFetchTelemetry('retry-failure', {
-        videoId,
-        quality,
-        attempts: MAX_TOKEN_FETCH_ATTEMPTS,
-      })
       return ''
     })().finally(() => {
       inFlightTokenRequestsRef.current.delete(requestKey)
@@ -152,7 +121,6 @@ export default function AdminSharePage() {
     inFlightTokenRequestsRef.current.set(requestKey, requestPromise)
     return requestPromise
   }, [
-    emitTokenFetchTelemetry,
     fetchAdminVideoToken,
     waitForTokenRetry,
   ])
@@ -161,18 +129,15 @@ export default function AdminSharePage() {
   const fetchComments = useCallback(async () => {
     if (!id) return
 
-    setCommentsLoading(true)
     try {
       const response = await apiFetch(`/api/comments?projectId=${id}`, { cache: 'no-store' })
       if (response.ok) {
         const commentsData = await response.json()
-      setComments(commentsData)
+        setComments(commentsData)
+      }
+    } catch (error) {
+      // Failed to load comments
     }
-  } catch (error) {
-    // Failed to load comments
-  } finally {
-    setCommentsLoading(false)
-  }
   }, [id])
 
   const transformProjectData = (projectData: any) => {
@@ -197,35 +162,37 @@ export default function AdminSharePage() {
   }
 
   const fetchTokensForVideos = useCallback(async (videos: any[]) => {
-    const sessionId = sessionIdRef.current
-
     return Promise.all(
       videos.map(async (video: any) => {
-        const cacheKey = `${sessionId}:${video.id}`
+        const cacheKey = `${video.id}:${defaultQuality}`
         const cached = tokenCacheRef.current.get(cacheKey)
-        if (cached) {
-          return cached
+        if (cached && Date.now() - cached.cachedAt < TOKEN_CACHE_MAX_AGE_MS) {
+          return cached.tokenized
         }
 
         try {
-          const [token720, token1080, token2160] = await Promise.all([
-            fetchAdminVideoTokenWithRetry(video.id, '720p', sessionId),
-            fetchAdminVideoTokenWithRetry(video.id, '1080p', sessionId),
-            fetchAdminVideoTokenWithRetry(video.id, '2160p', sessionId),
-          ])
+          // The player streams one URL, and the server resolves a token for a
+          // rendition that does not exist to one that does
+          const streamTokens: Record<StreamQuality, string> = { '720p': '', '1080p': '', '2160p': '' }
+          let hasStreamToken = false
+          for (const quality of STREAM_QUALITY_ORDER[defaultQuality]) {
+            const streamToken = await fetchAdminVideoTokenWithRetry(video.id, quality, sessionId)
+            if (streamToken) {
+              streamTokens[quality] = streamToken
+              hasStreamToken = true
+              break
+            }
+          }
 
-          let streamToken720p = token720
-          let streamToken1080p = token1080
-          let streamToken2160p = token2160
           let downloadToken = null
 
           if (video.approved) {
             const originalToken = await fetchAdminVideoTokenWithRetry(video.id, 'original', sessionId)
             if (originalToken) {
               downloadToken = originalToken
-              streamToken720p = streamToken720p || originalToken
-              streamToken1080p = streamToken1080p || originalToken
-              streamToken2160p = streamToken2160p || originalToken
+              if (!hasStreamToken) {
+                streamTokens[defaultQuality] = originalToken
+              }
             }
           }
 
@@ -239,15 +206,15 @@ export default function AdminSharePage() {
 
           const tokenized = {
             ...video,
-            streamUrl720p: streamToken720p ? `/api/content/${streamToken720p}` : '',
-            streamUrl1080p: streamToken1080p ? `/api/content/${streamToken1080p}` : '',
-            streamUrl2160p: streamToken2160p ? `/api/content/${streamToken2160p}` : '',
+            streamUrl720p: streamTokens['720p'] ? `/api/content/${streamTokens['720p']}` : '',
+            streamUrl1080p: streamTokens['1080p'] ? `/api/content/${streamTokens['1080p']}` : '',
+            streamUrl2160p: streamTokens['2160p'] ? `/api/content/${streamTokens['2160p']}` : '',
             downloadUrl: downloadToken ? `/api/content/${downloadToken}?download=true` : null,
             thumbnailUrl,
           }
 
           if (tokenized.streamUrl720p || tokenized.streamUrl1080p || tokenized.streamUrl2160p || tokenized.downloadUrl || tokenized.thumbnailUrl) {
-            tokenCacheRef.current.set(cacheKey, tokenized)
+            tokenCacheRef.current.set(cacheKey, { tokenized, cachedAt: Date.now() })
           }
           return tokenized
         } catch (error) {
@@ -255,9 +222,9 @@ export default function AdminSharePage() {
         }
       })
     )
-  }, [fetchAdminVideoTokenWithRetry])
+  }, [fetchAdminVideoTokenWithRetry, defaultQuality, sessionId])
 
-  // Load project data, settings, and admin user
+  // Load project data and admin user
   useEffect(() => {
     let isMounted = true
 
@@ -267,11 +234,10 @@ export default function AdminSharePage() {
         return
       }
       try {
-        // Fetch project, settings, and current user in parallel
-        const [projectResponse, userResponse, settingsResponse] = await Promise.all([
+        // Fetch project and current user in parallel
+        const [projectResponse, userResponse] = await Promise.all([
           apiFetch(`/api/projects/${id}`, { cache: 'no-store' }),
           apiFetch('/api/auth/session', { cache: 'no-store' }),
-          apiFetch('/api/settings', { cache: 'no-store' }),
         ])
 
         if (!isMounted) return
@@ -284,19 +250,11 @@ export default function AdminSharePage() {
             setAdminUser(userData.user)
           }
 
-          if (settingsResponse.ok) {
-            const settingsData = await settingsResponse.json()
-            setCompanyName(settingsData.companyName || 'Studio')
-          } else {
-            setCompanyName(projectData.companyName || 'Studio')
-          }
-
           if (isMounted) {
             const transformedData = transformProjectData(projectData)
             setProject(transformedData)
 
-            // Use project/company fallback for studio name and preview quality
-            setDefaultQuality(projectData.previewResolution || '720p')
+            setDefaultQuality(projectData.previewResolution in STREAM_QUALITY_ORDER ? projectData.previewResolution : '720p')
 
             if (!projectData.hideFeedback) {
               fetchComments()
@@ -427,7 +385,6 @@ export default function AdminSharePage() {
   // Fetch thumbnails for all video groups
   useEffect(() => {
     let isMounted = true
-    const sessionId = sessionIdRef.current
 
     async function fetchThumbnails() {
       if (!project?.videosByName || !id) {
@@ -467,7 +424,7 @@ export default function AdminSharePage() {
     return () => {
       isMounted = false
     }
-  }, [project?.videosByName, id, fetchAdminVideoTokenWithRetry])
+  }, [project?.videosByName, id, fetchAdminVideoTokenWithRetry, sessionId])
 
   // Determine initial view state based on URL params (same behavior as public share)
   useEffect(() => {
@@ -652,11 +609,10 @@ export default function AdminSharePage() {
               <VideoPlayer
                 videos={readyVideos}
                 projectId={project.id}
-                projectStatus={project.status}
                 defaultQuality={defaultQuality}
                 projectTitle={project.title}
                 projectDescription={project.description}
-                clientName={project.clientName}
+                clientName={clientDisplayName}
                 isPasswordProtected={!!project.sharePassword}
                 watermarkEnabled={project.watermarkEnabled}
                 activeVideoName={activeVideoName}
@@ -666,11 +622,13 @@ export default function AdminSharePage() {
                 isGuest={false}
                 allowAssetDownload={project.allowAssetDownload}
                 shareToken={null}
-                onApprove={undefined}
                 hideDownloadButton={true}
                 comments={!project.hideFeedback ? filteredComments : []}
                 timestampDisplayMode={project.timestampDisplay || 'TIMECODE'}
-                onCommentFocus={(commentId) => setFocusCommentId(commentId)}
+                onCommentFocus={(commentId) => {
+                  setFocusCommentId(commentId)
+                  setFocusRequest(request => request + 1)
+                }}
                 fillContainer={true}
               />
             </div>
@@ -680,16 +638,13 @@ export default function AdminSharePage() {
               <div className="max-h-[100vh] xl:shrink xl:flex-1 xl:max-w-[30%] 2xl:max-w-[25%] xl:min-w-[280px] flex flex-col xl:max-h-full xl:h-full overflow-hidden rounded-xl bg-card">
                 <CommentSection
                   projectId={project.id}
-                  projectSlug={project.slug}
                   comments={filteredComments}
                   focusCommentId={focusCommentId}
-                  clientName={clientDisplayName}
-                  clientEmail={project.recipients?.[0]?.email}
+                  focusRequest={focusRequest}
                   isApproved={project.status === 'APPROVED' || project.status === 'SHARE_ONLY'}
                   restrictToLatestVersion={project.restrictCommentsToLatestVersion}
                   videos={readyVideos}
                   isAdminView={true}
-                  smtpConfigured={project.smtpConfigured}
                   isPasswordProtected={!!project.sharePassword}
                   adminUser={adminUser}
                   recipients={project.recipients || []}
@@ -698,8 +653,6 @@ export default function AdminSharePage() {
                   timestampDisplayMode={project.timestampDisplay || 'TIMECODE'}
                   mobileCollapsible={true}
                   initialMobileCollapsed={true}
-                  onToggleVisibility={() => setHideComments(!hideComments)}
-                  showToggleButton={false}
                 />
               </div>
             )}

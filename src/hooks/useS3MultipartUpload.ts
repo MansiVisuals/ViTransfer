@@ -2,7 +2,7 @@
 
 import { useRef, useCallback } from 'react'
 import { apiPost } from '@/lib/api-client'
-import { getAccessToken } from '@/lib/token-store'
+import { randomId } from '@/lib/random-id'
 
 // Upload N parts in parallel via a shared worker pool. Each finished part
 // frees its slot for the next queued part — no straggler-blocks-batch waste.
@@ -63,8 +63,7 @@ export function useS3MultipartUpload() {
   // Best-effort abort on S3 to free incomplete multipart storage
   const abortOnServer = useCallback(async (uploadId: string, target: S3UploadTarget, bearerToken: string | null): Promise<void> => {
     try {
-      const token = bearerToken ?? getAccessToken()
-      const authHeader = token ? { headers: { Authorization: `Bearer ${token}` } } : {}
+      const authHeader = bearerToken ? { headers: { Authorization: `Bearer ${bearerToken}` } } : {}
       await apiPost(
         '/api/uploads/s3/abort',
         {
@@ -106,7 +105,7 @@ export function useS3MultipartUpload() {
       file: File,
       target: S3UploadTarget,
       callbacks: S3UploadCallbacks = {},
-      uploadKey: string = crypto.randomUUID()
+      uploadKey: string = randomId()
     ): Promise<void> => {
       const { onProgress, onSuccess, onError } = callbacks
       const abortController = new AbortController()
@@ -114,8 +113,9 @@ export function useS3MultipartUpload() {
 
       try {
         // ── 1. Request presigned part URLs ─────────────────────────────────────
-        // Prefer explicit bearer token (share pages), fallback to admin token from store
-        const bearerToken = target.bearerToken ?? getAccessToken()
+        // Only an explicit share token is pinned. Admin requests leave the header to
+        // apiFetch, which attaches the current token, so a refresh mid-upload is picked up.
+        const bearerToken = target.bearerToken ?? null
         const authInit: RequestInit = bearerToken
           ? { headers: { Authorization: `Bearer ${bearerToken}` } }
           : {}
@@ -125,7 +125,7 @@ export function useS3MultipartUpload() {
           abortController,
           uploadId: null,
           target,
-          bearerToken: bearerToken ?? null,
+          bearerToken,
         }
         activeUploadsRef.current.set(uploadKey, active)
 
@@ -147,7 +147,7 @@ export function useS3MultipartUpload() {
 
         // Cancelled during presign: the multipart upload now exists server-side, free it
         if (signal.aborted) {
-          await abortOnServer(presignRes.uploadId, target, bearerToken ?? null)
+          await abortOnServer(presignRes.uploadId, target, bearerToken)
           return
         }
 
@@ -335,7 +335,7 @@ export function useS3MultipartUpload() {
     [abortUpload, abortOnServer]
   )
 
-  /** Pause an in-progress upload. Takes effect between part batches. */
+  /** Pause an in-progress upload. Parts already in flight finish; no further part starts. */
   const pauseUpload = useCallback((uploadKey: string): void => {
     if (pauseGatesRef.current.has(uploadKey)) return
     let resolve: () => void

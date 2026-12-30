@@ -5,6 +5,7 @@ import { useTranslations } from 'next-intl'
 import { X, ChevronLeft, ChevronRight, Download } from 'lucide-react'
 import type { GalleryPhoto } from './PhotoGrid'
 import { cn } from '@/lib/utils'
+import { triggerDownload } from '@/lib/trigger-download'
 
 interface PhotoLightboxProps {
   photos: GalleryPhoto[]
@@ -118,14 +119,7 @@ export default function PhotoLightbox({
   if (!photo) return null
 
   const handleDownload = () => {
-    const a = document.createElement('a')
-    a.href = `${buildPhotoUrl(photo.id, 'full')}&download=true`
-    a.download = ''
-    a.rel = 'noopener'
-    a.style.display = 'none'
-    document.body.appendChild(a)
-    a.click()
-    document.body.removeChild(a)
+    triggerDownload(`${buildPhotoUrl(photo.id, 'full')}&download=true`)
   }
 
   const iconButtonClass = isGallery

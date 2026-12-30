@@ -51,9 +51,12 @@ export function ClientSelector({
   const [showContactDropdown, setShowContactDropdown] = useState(false)
   const [selectedCompanyId, setSelectedCompanyId] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
+  const [creatingCompany, setCreatingCompany] = useState(false)
   
   const companyRef = useRef<HTMLDivElement>(null)
   const contactRef = useRef<HTMLDivElement>(null)
+  const companySearchRequestRef = useRef(0)
+  const contactSearchRequestRef = useRef(0)
 
   // Close dropdowns when clicking outside
   useEffect(() => {
@@ -72,6 +75,7 @@ export function ClientSelector({
 
   // Search companies
   const searchCompanies = useCallback(async (query: string) => {
+    const requestId = ++companySearchRequestRef.current
     if (query.length < 1) {
       setCompanies([])
       return
@@ -82,7 +86,10 @@ export function ClientSelector({
       const response = await apiFetch(`/api/clients/search?q=${encodeURIComponent(query)}&type=company`)
       if (response.ok) {
         const data = await response.json()
-        setCompanies(data.companies || [])
+        // Only the latest search fills the list
+        if (requestId === companySearchRequestRef.current) {
+          setCompanies(data.companies || [])
+        }
       }
     } catch (err) {
       logError('Failed to search companies:', err)
@@ -93,6 +100,7 @@ export function ClientSelector({
 
   // Search contacts
   const searchContacts = useCallback(async (query: string) => {
+    const requestId = ++contactSearchRequestRef.current
     if (query.length < 1) {
       setContacts([])
       return
@@ -103,7 +111,9 @@ export function ClientSelector({
       const response = await apiFetch(`/api/clients/search?q=${encodeURIComponent(query)}&type=contact`)
       if (response.ok) {
         const data = await response.json()
-        setContacts(data.contacts || [])
+        if (requestId === contactSearchRequestRef.current) {
+          setContacts(data.contacts || [])
+        }
       }
     } catch (err) {
       logError('Failed to search contacts:', err)
@@ -175,8 +185,9 @@ export function ClientSelector({
   }
 
   async function handleCreateCompany() {
-    if (!companySearch.trim()) return
+    if (!companySearch.trim() || creatingCompany) return
 
+    setCreatingCompany(true)
     try {
       const response = await apiPost('/api/clients', { name: companySearch.trim() })
       if (response.company) {
@@ -186,6 +197,8 @@ export function ClientSelector({
       }
     } catch (err) {
       logError('Failed to create company:', err)
+    } finally {
+      setCreatingCompany(false)
     }
   }
 
@@ -260,6 +273,7 @@ export function ClientSelector({
                       type="button"
                       className="w-full px-3 py-2 text-left hover:bg-accent flex items-center gap-2 border-t border-border"
                       onClick={handleCreateCompany}
+                      disabled={creatingCompany}
                     >
                       <Plus className="w-4 h-4 text-primary" />
                       <span>{t('addCompany')} &quot;{companySearch.trim()}&quot;</span>

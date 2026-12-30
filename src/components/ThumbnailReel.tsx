@@ -5,6 +5,7 @@ import { useRef, useEffect, useState, useMemo } from 'react'
 import { useTranslations } from 'next-intl'
 import { CheckCircle2, ChevronLeft, ChevronRight, Film, Layers, Grid3X3, PanelRightClose, PanelRightOpen } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { sortVideoGroupNames } from '@/lib/video-groups'
 import { Button } from '@/components/ui/button'
 import ThemeToggle from '@/components/ThemeToggle'
 import LanguageToggle from '@/components/LanguageToggle'
@@ -50,31 +51,7 @@ export default function ThumbnailReel({
     setIsExpanded(!isExpanded)
   }
 
-  // Sort videos: For review (not approved) first, then approved, both alphabetically
-  const videoNames = useMemo(() => {
-    const names = Object.keys(videosByName)
-
-    // Separate into review and approved
-    const forReview: string[] = []
-    const approved: string[] = []
-
-    names.forEach(name => {
-      const videos = videosByName[name]
-      const hasApprovedVideo = videos.some((v: any) => v.approved === true)
-      if (hasApprovedVideo) {
-        approved.push(name)
-      } else {
-        forReview.push(name)
-      }
-    })
-
-    // Sort each group alphabetically
-    forReview.sort((a, b) => a.localeCompare(b))
-    approved.sort((a, b) => a.localeCompare(b))
-
-    // Return: review first, then approved
-    return [...forReview, ...approved]
-  }, [videosByName])
+  const videoNames = useMemo(() => sortVideoGroupNames(videosByName), [videosByName])
 
   const activeIndex = videoNames.indexOf(activeVideoName)
   const totalVideos = videoNames.length

@@ -37,6 +37,7 @@ export function RecipientManager({ projectId, companyId, onError, onRecipientsCh
   const [showAddForm, setShowAddForm] = useState(false)
   const [newEmail, setNewEmail] = useState('')
   const [newName, setNewName] = useState('')
+  const [adding, setAdding] = useState(false)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editEmail, setEditEmail] = useState('')
   const [editName, setEditName] = useState('')
@@ -112,6 +113,8 @@ export function RecipientManager({ projectId, companyId, onError, onRecipientsCh
   }
 
   const addRecipient = async () => {
+    if (adding) return
+
     if (!newEmail && !newName) {
       onError(t('enterNameOrEmail'))
       return
@@ -122,6 +125,7 @@ export function RecipientManager({ projectId, companyId, onError, onRecipientsCh
       return
     }
 
+    setAdding(true)
     try {
       await apiPost(`/api/projects/${projectId}/recipients`, {
         email: newEmail || null,
@@ -135,6 +139,8 @@ export function RecipientManager({ projectId, companyId, onError, onRecipientsCh
       await loadRecipients()
     } catch (error) {
       onError(error instanceof Error ? error.message : t('failedToAdd'))
+    } finally {
+      setAdding(false)
     }
   }
 
@@ -377,7 +383,7 @@ export function RecipientManager({ projectId, companyId, onError, onRecipientsCh
                         setShowContactDropdown(true)
                       }
                     }}
-                    placeholder={companyId ? t('clientNamePlaceholder') : t('clientNamePlaceholder')}
+                    placeholder={t('clientNamePlaceholder')}
                     className="pl-9"
                     autoFocus
                     autoComplete="off"
@@ -427,7 +433,7 @@ export function RecipientManager({ projectId, companyId, onError, onRecipientsCh
                   type="button"
                   onClick={addRecipient}
                   size="sm"
-                  disabled={!newEmail && !newName}
+                  disabled={adding || (!newEmail && !newName)}
                 >
                   <Plus className="w-4 h-4 mr-2" />
                   {tc('add')}

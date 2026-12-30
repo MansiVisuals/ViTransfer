@@ -10,13 +10,12 @@ export type ViewMode = 'grid' | 'table'
 interface ViewModeToggleProps {
   value: ViewMode
   onChange: (value: ViewMode) => void
-  className?: string
 }
 
-export default function ViewModeToggle({ value, onChange, className }: ViewModeToggleProps) {
+export default function ViewModeToggle({ value, onChange }: ViewModeToggleProps) {
   const t = useTranslations('controls')
   return (
-    <div className={cn('inline-flex items-center rounded-md border bg-card p-0.5', className)}>
+    <div className="inline-flex items-center rounded-md border bg-card p-0.5">
       <Button
         type="button"
         variant="ghost"

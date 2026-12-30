@@ -8,12 +8,7 @@ interface LocaleOption {
   name: string
 }
 
-interface LanguageToggleProps {
-  onChange?: (locale: string) => void
-
-}
-
-export default function LanguageToggle({ onChange }: LanguageToggleProps) {
+export default function LanguageToggle() {
   const [locale, setLocale] = useState<string>('en')
   const [availableLocales, setAvailableLocales] = useState<LocaleOption[]>([])
   const [mounted, setMounted] = useState(false)
@@ -39,29 +34,13 @@ export default function LanguageToggle({ onChange }: LanguageToggleProps) {
     async function init() {
       const { defaultLanguage, locales } = await fetchLanguageSettings()
 
-      // Priority: localStorage > browser language > admin default
+      // The page renders in the visitor's saved choice, else the admin default; the label must match
       const saved = localStorage.getItem('shareLanguage')
-      if (saved) {
-        setLocale(saved)
-        onChange?.(saved)
-        return
-      }
-
-      // Auto-detect from browser language
-      const browserLang = navigator.language?.split('-')[0] || 'en'
-      if (locales.some(l => l.code === browserLang)) {
-        setLocale(browserLang)
-        onChange?.(browserLang)
-        return
-      }
-
-      // Fall back to admin default
-      setLocale(defaultLanguage)
-      onChange?.(defaultLanguage)
+      setLocale(saved && locales.some(l => l.code === saved) ? saved : defaultLanguage)
     }
 
     init()
-  }, [fetchLanguageSettings, onChange])
+  }, [fetchLanguageSettings])
 
   const cycleLanguage = () => {
     if (availableLocales.length <= 1) return
@@ -72,7 +51,6 @@ export default function LanguageToggle({ onChange }: LanguageToggleProps) {
 
     setLocale(nextLocale)
     localStorage.setItem('shareLanguage', nextLocale)
-    onChange?.(nextLocale)
 
     // Dispatch event for ShareLocaleProvider to pick up
     window.dispatchEvent(new CustomEvent('shareLocaleChange', { detail: nextLocale }))

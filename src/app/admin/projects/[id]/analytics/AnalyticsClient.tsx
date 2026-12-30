@@ -159,7 +159,7 @@ export default function AnalyticsClient({ id }: { id: string }) {
       <div className="flex-1 min-h-0 bg-background flex items-center justify-center">
         <div className="text-center">
           <p className="text-muted-foreground mb-4">{tc('noResults')}</p>
-          <Link href="/admin/projects">
+          <Link href={`/admin/projects/${id}`}>
             <Button>{t('backToProject')}</Button>
           </Link>
         </div>

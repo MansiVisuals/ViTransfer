@@ -1,11 +1,13 @@
 'use client'
 
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useMemo } from 'react'
 import { useTranslations, useLocale } from 'next-intl'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 import { Calendar, ChevronLeft, ChevronRight, Copy, RefreshCw, BarChart3, Check, Link2 } from 'lucide-react'
 import { apiFetch } from '@/lib/api-client'
+import { copyToClipboard } from '@/lib/clipboard'
+import { dueDateToLocalDay } from '@/lib/due-date'
 import Link from 'next/link'
 
 interface CalendarProject {
@@ -20,6 +22,26 @@ interface CalendarProject {
 type ViewMode = 'calendar' | 'gantt'
 type CalendarScale = 'day' | 'week' | 'month' | 'year'
 type GanttRange = 'all' | '1m' | '3m' | '6m' | '1y'
+
+function dayKey(date: Date): string {
+  return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`
+}
+
+// Moves by whole months, clamping the day so the 31st never spills into the month after
+function addMonths(date: Date, months: number): Date {
+  const result = new Date(date)
+  const day = result.getDate()
+  result.setDate(1)
+  result.setMonth(result.getMonth() + months)
+  const daysInMonth = new Date(result.getFullYear(), result.getMonth() + 1, 0).getDate()
+  result.setDate(Math.min(day, daysInMonth))
+  return result
+}
+
+// Calendar apps need an absolute URL; the API returns a path when no app domain is configured
+function toAbsoluteUrl(url: string): string {
+  return url.startsWith('/') ? `${window.location.origin}${url}` : url
+}
 
 export default function CalendarPage() {
   const t = useTranslations('calendar')
@@ -55,7 +77,7 @@ export default function CalendarPage() {
       const response = await apiFetch('/api/calendar/token')
       if (response.ok) {
         const data = await response.json()
-        setFeedUrl(data.feedUrl || '')
+        setFeedUrl(toAbsoluteUrl(data.feedUrl || ''))
       }
     } catch {
       // Silently fail
@@ -73,7 +95,7 @@ export default function CalendarPage() {
       const response = await apiFetch('/api/calendar/token', { method: 'DELETE' })
       if (response.ok) {
         const data = await response.json()
-        setFeedUrl(data.feedUrl || '')
+        setFeedUrl(toAbsoluteUrl(data.feedUrl || ''))
       }
     } catch {
       // Silently fail
@@ -82,8 +104,8 @@ export default function CalendarPage() {
     }
   }
 
-  function copyFeedUrl() {
-    navigator.clipboard.writeText(feedUrl)
+  async function copyFeedUrl() {
+    if (!(await copyToClipboard(feedUrl))) return
     setCopied(true)
     setTimeout(() => setCopied(false), 2000)
   }
@@ -99,11 +121,23 @@ export default function CalendarPage() {
     }
   }
 
+  const projectsByDay = useMemo(() => {
+    const byDay = new Map<string, CalendarProject[]>()
+    for (const project of projects) {
+      if (!project.dueDate) continue
+      const key = dayKey(dueDateToLocalDay(project.dueDate))
+      const dayProjects = byDay.get(key)
+      if (dayProjects) {
+        dayProjects.push(project)
+      } else {
+        byDay.set(key, [project])
+      }
+    }
+    return byDay
+  }, [projects])
+
   function getProjectsForDate(date: Date): CalendarProject[] {
-    return projects.filter(p => {
-      const due = new Date(p.dueDate)
-      return due.getFullYear() === date.getFullYear() && due.getMonth() === date.getMonth() && due.getDate() === date.getDate()
-    })
+    return projectsByDay.get(dayKey(date)) ?? []
   }
 
   function isToday(date: Date): boolean {
@@ -117,20 +151,18 @@ export default function CalendarPage() {
 
   // Navigation
   function navigatePrev() {
+    if (calendarScale === 'month') return setCurrentDate(addMonths(currentDate, -1))
+    if (calendarScale === 'year') return setCurrentDate(addMonths(currentDate, -12))
     const d = new Date(currentDate)
-    if (calendarScale === 'day') d.setDate(d.getDate() - 1)
-    else if (calendarScale === 'week') d.setDate(d.getDate() - 7)
-    else if (calendarScale === 'month') d.setMonth(d.getMonth() - 1)
-    else d.setFullYear(d.getFullYear() - 1)
+    d.setDate(d.getDate() - (calendarScale === 'day' ? 1 : 7))
     setCurrentDate(d)
   }
 
   function navigateNext() {
+    if (calendarScale === 'month') return setCurrentDate(addMonths(currentDate, 1))
+    if (calendarScale === 'year') return setCurrentDate(addMonths(currentDate, 12))
     const d = new Date(currentDate)
-    if (calendarScale === 'day') d.setDate(d.getDate() + 1)
-    else if (calendarScale === 'week') d.setDate(d.getDate() + 7)
-    else if (calendarScale === 'month') d.setMonth(d.getMonth() + 1)
-    else d.setFullYear(d.getFullYear() + 1)
+    d.setDate(d.getDate() + (calendarScale === 'day' ? 1 : 7))
     setCurrentDate(d)
   }
 
@@ -415,11 +447,13 @@ export default function CalendarPage() {
       return { start, end }
     }
 
+    // Day 1 first: shifting months from the 29th-31st would overflow into the month after
     const months = ganttRangeMonths[ganttRange] || 3
     const start = new Date(ganttCenter)
-    start.setMonth(start.getMonth() - Math.floor(months / 2))
     start.setDate(1)
+    start.setMonth(start.getMonth() - Math.floor(months / 2))
     const end = new Date(ganttCenter)
+    end.setDate(1)
     end.setMonth(end.getMonth() + Math.ceil(months / 2))
     end.setDate(0) // last day of previous month
     return { start, end }
@@ -487,9 +521,7 @@ export default function CalendarPage() {
 
   function navigateGantt(direction: 'prev' | 'next') {
     const step = ganttRangeMonths[ganttRange] || 3
-    const d = new Date(ganttCenter)
-    d.setMonth(d.getMonth() + (direction === 'next' ? step : -step))
-    setGanttCenter(d)
+    setGanttCenter(addMonths(ganttCenter, direction === 'next' ? step : -step))
   }
 
   function getGanttHeaderLabel(): string {
@@ -672,7 +704,7 @@ export default function CalendarPage() {
                         href={`/admin/projects/${project.id}`}
                         className={`absolute h-6 rounded ${getStatusColor(project.status)} hover:opacity-80 transition-opacity flex items-center px-2 overflow-hidden`}
                         style={ganttBarStyle(project)}
-                        title={`${project.title} — Due: ${new Date(project.dueDate).toLocaleDateString()}`}
+                        title={`${project.title} — Due: ${dueDateToLocalDay(project.dueDate).toLocaleDateString()}`}
                       >
                         <span className="text-[10px] text-white truncate">{project.title}</span>
                       </Link>

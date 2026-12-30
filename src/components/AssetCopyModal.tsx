@@ -2,21 +2,11 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import { useTranslations } from 'next-intl'
-import { Copy, FileIcon, Loader2 } from 'lucide-react'
+import { Copy, Loader2 } from 'lucide-react'
 import { Button } from './ui/button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from './ui/dialog'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select'
-import { formatFileSize } from '@/lib/utils'
 import { apiFetch, apiPost } from '@/lib/api-client'
-
-interface VideoAsset {
-  id: string
-  fileName: string
-  fileSize: string
-  fileType: string
-  category: string | null
-  createdAt: string
-}
 
 interface Video {
   id: string
@@ -25,55 +15,38 @@ interface Video {
   versionLabel: string
 }
 
-interface AssetCopyMoveModalProps {
+interface AssetCopyModalProps {
   currentVideoId: string
   currentVideoName: string
   currentVersionLabel: string
   projectId: string
-  preSelectedAssetIds?: string[]
+  assetIds: string[]
   onClose: () => void
-  onComplete?: () => void
+  onComplete: () => void
   isOpen: boolean
 }
 
-export function AssetCopyMoveModal({
+export function AssetCopyModal({
   currentVideoId,
   currentVideoName,
   currentVersionLabel,
   projectId,
-  preSelectedAssetIds,
+  assetIds,
   onClose,
   onComplete,
   isOpen,
-}: AssetCopyMoveModalProps) {
+}: AssetCopyModalProps) {
   const t = useTranslations('videos')
-  const tc = useTranslations('common')
-  const [assets, setAssets] = useState<VideoAsset[]>([])
   const [videos, setVideos] = useState<Video[]>([])
-  const [selectedAssets, setSelectedAssets] = useState<Set<string>>(new Set())
   const [targetVideoId, setTargetVideoId] = useState<string>('')
   const [loading, setLoading] = useState(true)
   const [copying, setCopying] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [success, setSuccess] = useState<string | null>(null)
 
   const fetchData = useCallback(async () => {
     try {
       setLoading(true)
       setError(null)
-
-      // If assets are pre-selected from parent, skip fetching the asset list
-      if (!preSelectedAssetIds) {
-        const assetsResponse = await apiFetch(`/api/videos/${currentVideoId}/assets`)
-        if (!assetsResponse.ok) {
-          throw new Error(t('failedToFetchAssets'))
-        }
-        const assetsData = await assetsResponse.json()
-        setAssets(assetsData.assets)
-        setSelectedAssets(new Set(assetsData.assets.map((a: VideoAsset) => a.id)))
-      } else {
-        setSelectedAssets(new Set(preSelectedAssetIds))
-      }
 
       // Fetch all videos in project to choose target
       const videosResponse = await apiFetch(`/api/projects/${projectId}`)
@@ -92,7 +65,7 @@ export function AssetCopyMoveModal({
     } finally {
       setLoading(false)
     }
-  }, [currentVideoId, currentVideoName, projectId, preSelectedAssetIds, t])
+  }, [currentVideoId, currentVideoName, projectId, t])
 
   useEffect(() => {
     if (isOpen) {
@@ -100,43 +73,19 @@ export function AssetCopyMoveModal({
     }
   }, [fetchData, isOpen])
 
-  const toggleAsset = (assetId: string) => {
-    const newSelected = new Set(selectedAssets)
-    if (newSelected.has(assetId)) {
-      newSelected.delete(assetId)
-    } else {
-      newSelected.add(assetId)
-    }
-    setSelectedAssets(newSelected)
-  }
-
-  const selectAll = () => {
-    if (selectedAssets.size === assets.length) {
-      setSelectedAssets(new Set())
-    } else {
-      setSelectedAssets(new Set(assets.map((a) => a.id)))
-    }
-  }
-
   const handleCopyAssets = async () => {
-    if (selectedAssets.size === 0 || !targetVideoId) return
+    if (assetIds.length === 0 || !targetVideoId) return
 
     setCopying(true)
     setError(null)
-    setSuccess(null)
 
     // Copy assets in background without blocking UI
     apiPost(`/api/videos/${currentVideoId}/assets/copy-to-version`, {
-      assetIds: Array.from(selectedAssets),
+      assetIds,
       targetVideoId,
     })
       .then(() => {
-        setSuccess(t('copiedSuccessfully', { count: selectedAssets.size }))
-        setSelectedAssets(new Set())
-
-        if (onComplete) {
-          onComplete()
-        }
+        onComplete()
       })
       .catch((err) => {
         setError(err instanceof Error ? err.message : t('failedToCopy'))
@@ -144,15 +93,6 @@ export function AssetCopyMoveModal({
       .finally(() => {
         setCopying(false)
       })
-  }
-
-  const formatFileSizeBigInt = (bytes: string) => {
-    return formatFileSize(Number(bytes))
-  }
-
-  const getCategoryLabel = (category: string | null) => {
-    if (!category) return t('other')
-    return category.charAt(0).toUpperCase() + category.slice(1)
   }
 
   if (!isOpen) return null
@@ -202,55 +142,6 @@ export function AssetCopyMoveModal({
                 )}
               </div>
 
-              {/* Assets selection — only shown when no pre-selection from parent */}
-              {!preSelectedAssetIds && (
-                assets.length === 0 ? (
-                <div className="text-center py-8 text-muted-foreground">
-                  {t('noAssetsToCopy')}
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <h3 className="font-medium text-sm">{t('selectAssetsToCopy', { count: assets.length })}</h3>
-                    <Button variant="ghost" size="sm" onClick={selectAll}>
-                      {selectedAssets.size === assets.length ? tc('deselectAll') : tc('selectAll')}
-                    </Button>
-                  </div>
-
-                  <div className="space-y-2">
-                    {assets.map((asset) => (
-                      <div
-                        key={asset.id}
-                        className="flex items-center gap-3 p-3 border border-border rounded-lg hover:bg-accent/50 transition-colors"
-                      >
-                        <input
-                          type="checkbox"
-                          checked={selectedAssets.has(asset.id)}
-                          onChange={() => toggleAsset(asset.id)}
-                          className="h-4 w-4 rounded border-input"
-                        />
-                        <FileIcon className="h-5 w-5 text-muted-foreground flex-shrink-0" />
-                        <div className="flex-1 min-w-0">
-                          <p className="text-sm font-medium truncate">{asset.fileName}</p>
-                          <div className="flex gap-3 text-xs text-muted-foreground">
-                            <span>{formatFileSizeBigInt(asset.fileSize)}</span>
-                            <span>•</span>
-                            <span>{getCategoryLabel(asset.category)}</span>
-                          </div>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ))}
-
-              {/* Success message */}
-              {success && (
-                <div className="p-3 bg-success-visible border border-success-visible rounded-md text-success text-sm">
-                  {success}
-                </div>
-              )}
-
               {/* Error message */}
               {error && (
                 <div className="p-3 bg-destructive/10 border border-destructive rounded-md text-destructive text-sm">
@@ -260,7 +151,7 @@ export function AssetCopyMoveModal({
 
               <Button
                 onClick={handleCopyAssets}
-                disabled={copying || selectedAssets.size === 0 || !targetVideoId || videos.length === 0}
+                disabled={copying || assetIds.length === 0 || !targetVideoId || videos.length === 0}
                 className="w-full"
               >
                 {copying ? (
@@ -271,7 +162,7 @@ export function AssetCopyMoveModal({
                 ) : (
                   <>
                     <Copy className="h-4 w-4 mr-2" />
-                    {t('copyAssets', { count: selectedAssets.size })}
+                    {t('copyAssets', { count: assetIds.length })}
                   </>
                 )}
               </Button>

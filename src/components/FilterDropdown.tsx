@@ -25,12 +25,10 @@ interface FilterGroup {
 
 interface FilterDropdownProps {
   groups: FilterGroup[]
-  triggerLabel?: string
-  triggerIcon?: React.ReactNode
   width?: string
 }
 
-export default function FilterDropdown({ groups, triggerLabel, triggerIcon, width }: FilterDropdownProps) {
+export default function FilterDropdown({ groups, width }: FilterDropdownProps) {
   const t = useTranslations('common')
   const [isOpen, setIsOpen] = useState(false)
   const [searchByGroup, setSearchByGroup] = useState<Record<string, string>>({})
@@ -65,10 +63,10 @@ export default function FilterDropdown({ groups, triggerLabel, triggerIcon, widt
         className={cn(
           isFiltering && 'text-primary border-primary'
         )}
-        title={triggerLabel || t('filter')}
+        title={t('filter')}
       >
-        {triggerIcon || <Funnel className={cn('w-4 h-4', isFiltering && 'fill-primary')} />}
-        <span className="hidden sm:inline ml-2">{triggerLabel || t('filter')}</span>
+        <Funnel className={cn('w-4 h-4', isFiltering && 'fill-primary')} />
+        <span className="hidden sm:inline ml-2">{t('filter')}</span>
         {isFiltering && (
           <span className="ml-1 px-1.5 py-0.5 bg-primary text-primary-foreground text-xs rounded-full font-medium">
             {groups.reduce((sum, g) => sum + g.selected.size, 0)}

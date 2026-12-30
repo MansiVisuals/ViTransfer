@@ -12,9 +12,10 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { PasswordInput } from '@/components/ui/password-input'
 import { Button } from '@/components/ui/button'
-import { Lock, Check, Mail, KeyRound, Download, Loader2 } from 'lucide-react'
+import { Lock, Check, Mail, KeyRound } from 'lucide-react'
 import BrandLogo from '@/components/BrandLogo'
 import { loadShareToken, saveShareToken } from '@/lib/share-token-store'
+import { triggerDownload } from '@/lib/trigger-download'
 import { loadPortalSession } from '@/app/portal/portalSession'
 import ThemeToggle from '@/components/ThemeToggle'
 import LanguageToggle from '@/components/LanguageToggle'
@@ -32,17 +33,20 @@ interface SharePageClientProps {
 export default function SharePageClient({ token }: SharePageClientProps) {
   const t = useTranslations('share')
   const tc = useTranslations('common')
+  const tv = useTranslations('videos')
   const searchParams = useSearchParams()
   const pathname = usePathname()
   const router = useRouter()
 
-  const urlTimestamp = searchParams?.get('t') ? parseFloat(searchParams.get('t')!) : null
+  const parsedTimestamp = parseFloat(searchParams?.get('t') || '')
+  const urlTimestamp = Number.isFinite(parsedTimestamp) && parsedTimestamp >= 0 ? parsedTimestamp : null
   const urlVideoName = searchParams?.get('video') || null
   const urlAlbumId = searchParams?.get('album') || null
   const urlVersion = searchParams?.get('version') ? parseInt(searchParams.get('version')!, 10) : null
   const urlFocusCommentId = searchParams?.get('comment') || null
 
   const [focusCommentId, setFocusCommentId] = useState<string | null>(urlFocusCommentId)
+  const [focusRequest, setFocusRequest] = useState(0)
   const [isPasswordProtected, setIsPasswordProtected] = useState<boolean | null>(null)
   const [isAuthenticated, setIsAuthenticated] = useState(false)
   const [isGuest, setIsGuest] = useState(false)
@@ -58,9 +62,9 @@ export default function SharePageClient({ token }: SharePageClientProps) {
   const [sendingOtp, setSendingOtp] = useState(false)
   const [error, setError] = useState('')
   const [project, setProject] = useState<any>(null)
+  // The project request ended without a project (not found, rate limited, network error)
+  const [loadFailed, setLoadFailed] = useState(false)
   const [comments, setComments] = useState<any[]>([])
-  const [_commentsLoading, setCommentsLoading] = useState(false)
-  const [_companyName, setCompanyName] = useState('Studio')
   const [defaultQuality, setDefaultQuality] = useState<'720p' | '1080p' | '2160p'>('720p')
   const [activeVideoName, setActiveVideoName] = useState<string>('')
   const [activeVideos, setActiveVideos] = useState<any[]>([])
@@ -74,6 +78,7 @@ export default function SharePageClient({ token }: SharePageClientProps) {
   const [thumbnailsByName, setThumbnailsByName] = useState<Map<string, string>>(new Map())
   const [thumbnailsLoading, setThumbnailsLoading] = useState(true)
   const [downloadingAll, setDownloadingAll] = useState(false)
+  const [downloadAllError, setDownloadAllError] = useState<string | null>(null)
   const [viewMode, setViewMode] = useState<ShareViewMode>('grid')
   const [albumCount, setAlbumCount] = useState(0)
 
@@ -81,6 +86,7 @@ export default function SharePageClient({ token }: SharePageClientProps) {
   const storageKey = token || ''
   const tokenCacheRef = useRef<Map<string, any>>(new Map())
   const inFlightTokenRequestsRef = useRef<Map<string, Promise<string>>>(new Map())
+  const thumbnailTokensRef = useRef<Map<string, string>>(new Map())
 
   /** Read GDPR analytics consent from localStorage */
   const getConsentHeader = (): Record<string, string> => {
@@ -121,7 +127,6 @@ export default function SharePageClient({ token }: SharePageClientProps) {
   const fetchComments = useCallback(async () => {
     if (!token || !shareToken) return
 
-    setCommentsLoading(true)
     try {
       const response = await fetch(`/api/share/${token}/comments`, {
         cache: 'no-store',
@@ -134,8 +139,6 @@ export default function SharePageClient({ token }: SharePageClientProps) {
         setComments(commentsData)
       }
     } catch (error) {
-    } finally {
-      setCommentsLoading(false)
     }
   }, [token, shareToken])
 
@@ -160,45 +163,6 @@ export default function SharePageClient({ token }: SharePageClientProps) {
       window.removeEventListener('commentDeleted', handleCommentDeleted)
     }
   }, [fetchComments])
-
-  const fetchProjectData = async (tokenOverride?: string | null) => {
-    try {
-      const authToken = tokenOverride || shareToken
-      const projectResponse = await fetch(`/api/share/${token}`, {
-        cache: 'no-store',
-        headers: { ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}), ...getConsentHeader() }
-      })
-
-      // Recover from stale/expired stored share token
-      if (projectResponse.status === 401 && authToken) {
-        saveShareToken(storageKey, null)
-        setShareToken(null)
-        return
-      }
-
-      if (projectResponse.ok) {
-        const projectData = await projectResponse.json()
-
-        if (projectData.shareToken) {
-          setShareToken(projectData.shareToken)
-          saveShareToken(storageKey, projectData.shareToken)
-        } else if (tokenOverride) {
-          setShareToken(tokenOverride)
-          saveShareToken(storageKey, tokenOverride)
-        }
-        setProject(projectData)
-
-        tokenCacheRef.current.clear()
-
-        if (projectData.feedbackEnabled) {
-          fetchComments()
-        }
-      }
-    } catch (error) {
-    }
-  }
-
-  // Company name and default quality loaded from project settings
 
   useEffect(() => {
     let isMounted = true
@@ -283,33 +247,38 @@ export default function SharePageClient({ token }: SharePageClientProps) {
           return
         }
 
-        if (response.status === 403 || response.status === 404) {
+        if (!response.ok) {
+          // Leave the loading state so the "not found" card shows instead of a spinner
+          setIsPasswordProtected(prev => prev ?? false)
+          setLoadFailed(true)
           return
         }
 
-        if (response.ok) {
-          const projectData = await response.json()
-          if (projectData.shareToken) {
-            setShareToken(projectData.shareToken)
-            saveShareToken(storageKey, projectData.shareToken)
+        const projectData = await response.json()
+        if (projectData.shareToken) {
+          setShareToken(projectData.shareToken)
+          saveShareToken(storageKey, projectData.shareToken)
+        }
+        if (isMounted) {
+          setProject(projectData)
+          setLoadFailed(false)
+          setIsPasswordProtected(!!projectData.recipients && projectData.recipients.length > 0)
+          setIsAuthenticated(true)
+          setIsGuest(projectData.isGuest || false)
+
+          if (projectData.settings) {
+            setDefaultQuality(projectData.previewResolution || projectData.settings.defaultPreviewResolution || '720p')
           }
-          if (isMounted) {
-            setProject(projectData)
-            setIsPasswordProtected(!!projectData.recipients && projectData.recipients.length > 0)
-            setIsAuthenticated(true)
-            setIsGuest(projectData.isGuest || false)
 
-            if (projectData.settings) {
-              setCompanyName(projectData.settings.companyName || 'Studio')
-              setDefaultQuality(projectData.previewResolution || projectData.settings.defaultPreviewResolution || '720p')
-            }
-
-            if (projectData.feedbackEnabled) {
-              fetchComments()
-            }
+          if (projectData.feedbackEnabled) {
+            fetchComments()
           }
         }
       } catch (error) {
+        if (isMounted) {
+          setIsPasswordProtected(prev => prev ?? false)
+          setLoadFailed(true)
+        }
       }
     }
 
@@ -375,6 +344,10 @@ export default function SharePageClient({ token }: SharePageClientProps) {
     if (!shareToken) return ''
 
     const requestKey = `${shareToken}:${videoId}:${quality}`
+    // The grid and the player both ask for a video's thumbnail token
+    const knownThumbnailToken = thumbnailTokensRef.current.get(requestKey)
+    if (knownThumbnailToken) return knownThumbnailToken
+
     const inFlight = inFlightTokenRequestsRef.current.get(requestKey)
     if (inFlight) return inFlight
 
@@ -385,7 +358,9 @@ export default function SharePageClient({ token }: SharePageClientProps) {
       })
       if (!response.ok) return ''
       const data = await response.json()
-      return data.token || ''
+      const videoToken: string = data.token || ''
+      if (videoToken && quality === 'thumbnail') thumbnailTokensRef.current.set(requestKey, videoToken)
+      return videoToken
     })().finally(() => {
       inFlightTokenRequestsRef.current.delete(requestKey)
     })
@@ -443,7 +418,7 @@ export default function SharePageClient({ token }: SharePageClientProps) {
           }
 
           let thumbnailUrl = null
-          if (video.thumbnailPath) {
+          if (video.hasThumbnail) {
             const thumbToken = await fetchVideoToken(video.id, 'thumbnail')
             if (thumbToken) {
               thumbnailUrl = `/api/content/${thumbToken}`
@@ -488,8 +463,8 @@ export default function SharePageClient({ token }: SharePageClientProps) {
       const tokenized = await fetchTokensForVideos(activeVideosRaw)
       if (isMounted) {
         setActiveVideos(tokenized)
+        setTokensLoading(false)
       }
-      setTokensLoading(false)
     }
 
     loadTokens()
@@ -514,7 +489,7 @@ export default function SharePageClient({ token }: SharePageClientProps) {
         await Promise.all(
           Object.entries(project.videosByName as Record<string, any[]>).map(async ([name, videos]) => {
             // Find a video with a thumbnail
-            const videoWithThumb = videos.find((v: any) => v.thumbnailPath)
+            const videoWithThumb = videos.find((v: any) => v.hasThumbnail)
             if (videoWithThumb) {
               const thumbToken = await fetchVideoToken(videoWithThumb.id, 'thumbnail')
               if (thumbToken && isMounted) {
@@ -555,6 +530,11 @@ export default function SharePageClient({ token }: SharePageClientProps) {
   }, [project?.videosByName, urlVideoName, urlAlbumId])
 
   const handleVideoSelect = useCallback((videoName: string) => {
+    // From the overview the player mounts fresh: do not hand it the previous video's versions first
+    if (viewState !== 'player' && videoName !== activeVideoName) {
+      setActiveVideos([])
+      setTokensLoading(true)
+    }
     setActiveVideoName(videoName)
     setActiveVideosRaw(project.videosByName[videoName])
     setViewState('player')
@@ -562,7 +542,7 @@ export default function SharePageClient({ token }: SharePageClientProps) {
     const params = new URLSearchParams(searchParams?.toString() || '')
     params.set('video', videoName)
     router.replace(`${pathname}?${params.toString()}`, { scroll: false })
-  }, [project?.videosByName, searchParams, pathname, router])
+  }, [project?.videosByName, viewState, activeVideoName, searchParams, pathname, router])
 
   const handleBackToGrid = useCallback(() => {
     setViewState('grid')
@@ -578,6 +558,7 @@ export default function SharePageClient({ token }: SharePageClientProps) {
 
     try {
       setDownloadingAll(true)
+      setDownloadAllError(null)
 
       const response = await fetch(`/api/share/${token}/download-all-token`, {
         method: 'POST',
@@ -588,25 +569,20 @@ export default function SharePageClient({ token }: SharePageClientProps) {
 
       if (!response.ok) {
         const data = await response.json().catch(() => ({}))
-        throw new Error(data.error || 'Download failed')
+        setDownloadAllError(typeof data.error === 'string' && data.error ? data.error : tv('downloadFailed'))
+        return
       }
 
       const { urls } = await response.json()
 
       if (!Array.isArray(urls) || urls.length === 0) {
-        throw new Error('No download links available')
+        setDownloadAllError(tv('downloadFailed'))
+        return
       }
 
       // Trigger each approved video as its own download to avoid server-side ZIP creation.
       for (let i = 0; i < urls.length; i += 1) {
-        const link = document.createElement('a')
-        link.href = urls[i]
-        link.download = ''
-        link.rel = 'noopener'
-        link.style.display = 'none'
-        document.body.appendChild(link)
-        link.click()
-        document.body.removeChild(link)
+        triggerDownload(urls[i])
 
         // Stagger starts slightly so browsers process each save request reliably.
         if (i < urls.length - 1) {
@@ -614,10 +590,11 @@ export default function SharePageClient({ token }: SharePageClientProps) {
         }
       }
     } catch {
+      setDownloadAllError(tv('downloadFailed'))
     } finally {
       setDownloadingAll(false)
     }
-  }, [downloadingAll, shareToken, token])
+  }, [downloadingAll, shareToken, token, tv])
 
   async function handleSendOtp(e: React.FormEvent) {
     e.preventDefault()
@@ -740,7 +717,8 @@ export default function SharePageClient({ token }: SharePageClientProps) {
     }
   }
 
-  if (isPasswordProtected === null) {
+  // After a login the project request is still on its way
+  if (isPasswordProtected === null || (isAuthenticated && !project && !loadFailed)) {
     return (
       <div className="flex-1 min-h-0 bg-background flex items-center justify-center">
         <p className="text-muted-foreground">{tc('loading')}</p>
@@ -864,7 +842,7 @@ export default function SharePageClient({ token }: SharePageClientProps) {
                         }}
                         className="flex-1"
                       >
-                        Back
+                        {tc('back')}
                       </Button>
                       <Button
                         type="submit"
@@ -874,7 +852,7 @@ export default function SharePageClient({ token }: SharePageClientProps) {
                         className="flex-1"
                       >
                         <Check className="w-4 h-4 mr-2" />
-                        {loading ? 'Verifying...' : 'Verify'}
+                        {loading ? t('verifying') : t('verify')}
                       </Button>
                     </div>
                   </form>
@@ -1053,6 +1031,7 @@ export default function SharePageClient({ token }: SharePageClientProps) {
                   onDownloadAll={showDownloadAll ? handleDownloadAll : undefined}
                   downloadingAll={downloadingAll}
                   downloadAllLabel={t('downloadAllVideos', { count: approvedCount })}
+                  downloadAllError={downloadAllError}
                   viewMode={viewMode}
                   albumCount={albumCount}
                 />
@@ -1130,7 +1109,7 @@ export default function SharePageClient({ token }: SharePageClientProps) {
             <Card className="bg-card border-border">
               <CardContent className="py-12 text-center">
                 <p className="text-muted-foreground">
-                  {tokensLoading ? 'Loading video...' : 'No videos are ready for review yet. Please check back later.'}
+                  {tokensLoading ? tv('loadingVideo') : t('noVideosReady')}
                 </p>
               </CardContent>
             </Card>
@@ -1142,7 +1121,6 @@ export default function SharePageClient({ token }: SharePageClientProps) {
               <VideoPlayer
                 videos={readyVideos}
                 projectId={project.id}
-                projectStatus={project.status}
                 defaultQuality={defaultQuality}
                 projectTitle={project.title}
                 projectDescription={isGuest ? null : project.description}
@@ -1150,7 +1128,7 @@ export default function SharePageClient({ token }: SharePageClientProps) {
                 isPasswordProtected={isPasswordProtected || false}
                 watermarkEnabled={project.watermarkEnabled}
                 activeVideoName={activeVideoName}
-                onApprove={isGuest ? undefined : fetchProjectData}
+                allowApprove={!isGuest}
                 authenticatedEmail={authenticatedEmail}
                 authenticatedName={authenticatedName}
                 initialSeekTime={initialSeekTime}
@@ -1162,7 +1140,10 @@ export default function SharePageClient({ token }: SharePageClientProps) {
                 shareToken={shareToken}
                 comments={project.feedbackEnabled && !isGuest ? filteredComments : []}
                 timestampDisplayMode={project.timestampDisplay || 'TIMECODE'}
-                onCommentFocus={(commentId) => setFocusCommentId(commentId)}
+                onCommentFocus={(commentId) => {
+                  setFocusCommentId(commentId)
+                  setFocusRequest(request => request + 1)
+                }}
                 usePreviewForApprovedPlayback={project.usePreviewForApprovedPlayback}
                 fillContainer={true}
               />
@@ -1174,13 +1155,11 @@ export default function SharePageClient({ token }: SharePageClientProps) {
                   projectId={project.id}
                   comments={filteredComments}
                   focusCommentId={focusCommentId}
-                  clientName={project.clientName}
-                  clientEmail={project.clientEmail}
+                  focusRequest={focusRequest}
                   isApproved={project.status === 'APPROVED' || project.status === 'SHARE_ONLY'}
                   restrictToLatestVersion={project.restrictCommentsToLatestVersion}
                   videos={readyVideos}
                   isAdminView={false}
-                  smtpConfigured={project.smtpConfigured}
                   isPasswordProtected={isPasswordProtected || false}
                   recipients={project.recipients || []}
                   shareToken={shareToken}
@@ -1191,8 +1170,6 @@ export default function SharePageClient({ token }: SharePageClientProps) {
                   authenticatedEmail={authenticatedEmail}
                   allowClientAssetUpload={project.allowClientAssetUpload || false}
                   maxCommentAttachments={project.settings?.maxCommentAttachments ?? 10}
-                  onToggleVisibility={() => setHideComments(!hideComments)}
-                  showToggleButton={false}
                 />
               </div>
             )}

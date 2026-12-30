@@ -8,6 +8,7 @@ import { Button } from './ui/button'
 import { Card, CardContent } from './ui/card'
 import type { ShareViewMode } from './ShareViewToggle'
 import { cn } from '@/lib/utils'
+import { sortVideoGroupNames } from '@/lib/video-groups'
 
 interface ThumbnailGridProps {
   videosByName: Record<string, any[]>
@@ -22,6 +23,8 @@ interface ThumbnailGridProps {
   onDownloadAll?: () => void
   downloadingAll?: boolean
   downloadAllLabel?: string
+  /** Message for a download-all request that failed */
+  downloadAllError?: string | null
   /** Page-level view mode, owned by the page top bar */
   viewMode?: ShareViewMode
   /** Album count for the hero meta line (0 hides the entry) */
@@ -40,6 +43,7 @@ export default function ThumbnailGrid({
   onDownloadAll,
   downloadingAll = false,
   downloadAllLabel,
+  downloadAllError = null,
   viewMode = 'grid',
   albumCount = 0,
 }: ThumbnailGridProps) {
@@ -49,31 +53,7 @@ export default function ThumbnailGrid({
   const [showApproveHint, setShowApproveHint] = useState(false)
   const approveHintTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
-  // Sort videos: For review (not approved) first, then approved, both alphabetically
-  const videoNames = useMemo(() => {
-    const names = Object.keys(videosByName)
-
-    // Separate into review and approved
-    const forReview: string[] = []
-    const approved: string[] = []
-
-    names.forEach(name => {
-      const videos = videosByName[name]
-      const hasApprovedVideo = videos.some((v: any) => v.approved === true)
-      if (hasApprovedVideo) {
-        approved.push(name)
-      } else {
-        forReview.push(name)
-      }
-    })
-
-    // Sort each group alphabetically
-    forReview.sort((a, b) => a.localeCompare(b))
-    approved.sort((a, b) => a.localeCompare(b))
-
-    // Return: review first, then approved
-    return [...forReview, ...approved]
-  }, [videosByName])
+  const videoNames = useMemo(() => sortVideoGroupNames(videosByName), [videosByName])
 
   const videoCount = videoNames.length
   const approvedCount = videoNames.filter(name =>
@@ -167,6 +147,9 @@ export default function ThumbnailGrid({
           )}
           {showApproveHint && (
             <p className="w-full text-xs text-muted-foreground text-right">{t('approveToDownloadHint')}</p>
+          )}
+          {downloadAllError && (
+            <p role="alert" className="w-full text-xs text-destructive text-right">{downloadAllError}</p>
           )}
         </div>
 

@@ -1,17 +1,15 @@
 'use client'
 
-import { useState, useEffect, useRef, useCallback } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { Comment, Video } from '@prisma/client'
 import { Card, CardContent, CardHeader, CardTitle } from './ui/card'
-import { Button } from './ui/button'
-import { CheckCircle2, MessageSquare, ChevronDown, ChevronUp, PanelRightClose } from 'lucide-react'
+import { CheckCircle2, MessageSquare, ChevronDown, ChevronUp } from 'lucide-react'
 import { useTranslations } from 'next-intl'
 import { cn } from '@/lib/utils'
 import MessageBubble from './MessageBubble'
 import CommentInput from './CommentInput'
 import { useCommentManagement } from '@/hooks/useCommentManagement'
 import { formatDate } from '@/lib/utils'
-import { apiFetch } from '@/lib/api-client'
 import { formatCommentTimestamp, timecodeToSeekSeconds } from '@/lib/timecode'
 
 type CommentWithReplies = Comment & {
@@ -20,16 +18,14 @@ type CommentWithReplies = Comment & {
 
 interface CommentSectionProps {
   projectId: string
-  projectSlug?: string
   comments: CommentWithReplies[]
   focusCommentId?: string | null
-  clientName: string
-  clientEmail?: string
+  /** Bumped on every focus request, so the same comment can be focused again */
+  focusRequest?: number
   isApproved: boolean
   restrictToLatestVersion?: boolean
   videos?: Video[]
   isAdminView?: boolean
-  smtpConfigured?: boolean
   isPasswordProtected?: boolean
   adminUser?: any
   recipients?: Array<{ id: string; name: string | null; email: string | null }>
@@ -41,23 +37,17 @@ interface CommentSectionProps {
   authenticatedEmail?: string | null
   allowClientAssetUpload?: boolean
   maxCommentAttachments?: number
-  onToggleVisibility?: () => void
-  showToggleButton?: boolean
-  onMobileExpandedChange?: (expanded: boolean) => void
 }
 
 export default function CommentSection({
   projectId,
-  projectSlug: _projectSlug,
   comments: initialComments,
   focusCommentId = null,
-  clientName,
-  clientEmail,
+  focusRequest = 0,
   isApproved,
   restrictToLatestVersion = false,
   videos = [],
   isAdminView = false,
-  smtpConfigured: _smtpConfigured = false,
   isPasswordProtected = false,
   adminUser = null,
   recipients = [],
@@ -69,12 +59,8 @@ export default function CommentSection({
   authenticatedEmail = null,
   allowClientAssetUpload = false,
   maxCommentAttachments,
-  onToggleVisibility,
-  showToggleButton = false,
-  onMobileExpandedChange,
 }: CommentSectionProps) {
   const t = useTranslations('comments')
-  const tCommon = useTranslations('common')
   const [isMobileCollapsed, setIsMobileCollapsed] = useState(initialMobileCollapsed)
   const {
     comments,
@@ -82,7 +68,6 @@ export default function CommentSection({
     selectedTimestamp,
     selectedVideoId,
     selectedVideoFps,
-    loading,
     replyingToCommentId,
     authorName,
     nameSource,
@@ -113,55 +98,24 @@ export default function CommentSection({
     projectId,
     initialComments,
     videos,
-    clientEmail,
     isPasswordProtected,
     adminUser,
     recipients,
-    clientName,
     restrictToLatestVersion,
     shareToken,
     useAdminAuth: isAdminView,
     authenticatedEmail,
   })
 
-  // Auto-scroll to latest comment (like messaging apps)
-  const messagesEndRef = useRef<HTMLDivElement>(null)
   const messagesContainerRef = useRef<HTMLDivElement>(null)
-  const [localComments, setLocalComments] = useState<CommentWithReplies[]>(initialComments)
 
-  // Fetch comments function (only used for event-triggered updates)
-  const fetchComments = useCallback(async () => {
-    try {
-      const response = isAdminView
-        ? await apiFetch(`/api/comments?projectId=${projectId}`)
-        : shareToken
-          ? await fetch(`/api/comments?projectId=${projectId}`, {
-              headers: { Authorization: `Bearer ${shareToken}` },
-            })
-          : null
-
-      if (!response) return
-
-      if (response.ok) {
-        const freshComments = await response.json()
-        setLocalComments(freshComments)
-      }
-    } catch (error) {
-      // Silent fail - keep showing existing comments
-    }
-  }, [isAdminView, projectId, shareToken])
-
-  // Initialize localComments only (no polling - hook handles optimistic updates)
-  useEffect(() => {
-    setLocalComments(initialComments)
-  }, [initialComments])
-
-  const lastFocusedCommentRef = useRef<string | null>(null)
+  const lastFocusRef = useRef<string | null>(null)
   useEffect(() => {
     if (!focusCommentId) return
-    if (lastFocusedCommentRef.current === focusCommentId) return
+    const focusKey = `${focusCommentId}:${focusRequest}`
+    if (lastFocusRef.current === focusKey) return
 
-    lastFocusedCommentRef.current = focusCommentId
+    lastFocusRef.current = focusKey
 
     let attempts = 0
     const maxAttempts = 6
@@ -185,33 +139,7 @@ export default function CommentSection({
     }
 
     setTimeout(tryScroll, 100)
-  }, [focusCommentId, localComments.length])
-
-  // Listen for immediate comment updates (delete, approve, post, etc.)
-  useEffect(() => {
-    const handleCommentPosted = (e: CustomEvent) => {
-      // Use the comments data from the event if available, otherwise refetch
-      if (e.detail?.comments) {
-        setLocalComments(e.detail.comments)
-      } else {
-        fetchComments()
-      }
-    }
-
-    const handleCommentUpdate = () => {
-      fetchComments()
-    }
-
-    window.addEventListener('commentDeleted', handleCommentUpdate)
-    window.addEventListener('commentPosted', handleCommentPosted as EventListener)
-    window.addEventListener('videoApprovalChanged', handleCommentUpdate)
-
-    return () => {
-      window.removeEventListener('commentDeleted', handleCommentUpdate)
-      window.removeEventListener('commentPosted', handleCommentPosted as EventListener)
-      window.removeEventListener('videoApprovalChanged', handleCommentUpdate)
-    }
-  }, [projectId, fetchComments])
+  }, [focusCommentId, focusRequest])
 
   const latestVideoVersion = videos.length > 0
     ? Math.max(...videos.map(v => v.version))
@@ -225,20 +153,16 @@ export default function CommentSection({
   const approvedVideo = videos.find(v => (v as any).approved === true)
   const commentsDisabled = isApproved || isCurrentVideoApproved || hasAnyApprovedVideo
 
-  // Always use hook comments (includes optimistic updates)
-  // Local comments only used as fallback if hook hasn't loaded
-  const mergedComments = comments.length > 0 ? comments : localComments
-
   const displayComments = (() => {
     if (!selectedVideoId) {
       // No video selected - show all or latest version only
       return restrictToLatestVersion && latestVideoVersion
-        ? mergedComments.filter(comment => comment.videoVersion === latestVideoVersion)
-        : mergedComments
+        ? comments.filter(comment => comment.videoVersion === latestVideoVersion)
+        : comments
     }
 
     // Both admin and share page: show comments for specific videoId only
-    return mergedComments.filter(comment => comment.videoId === selectedVideoId)
+    return comments.filter(comment => comment.videoId === selectedVideoId)
   })()
 
   const sortedComments = [...displayComments].sort((a, b) => {
@@ -271,10 +195,10 @@ export default function CommentSection({
 
   const currentVideoRestricted = Boolean(restrictToLatestVersion && selectedVideoId && !isCurrentVideoAllowed())
   const restrictionMessage = currentVideoRestricted
-    ? `You can only leave feedback on the latest version. Please switch to version ${latestVideoVersion} to comment.`
+    ? `${t('restrictedToLatest')} ${latestVideoVersion} ${t('toComment')}`
     : undefined
 
-  const replyingToComment = mergedComments.find(c => c.id === replyingToCommentId) || null
+  const replyingToComment = comments.find(c => c.id === replyingToCommentId) || null
 
   const formatMessageTime = (date: Date) => {
     const now = new Date()
@@ -326,17 +250,6 @@ export default function CommentSection({
             <MessageSquare className="w-5 h-5" />
             {t('feedbackAndDiscussion')}
           </CardTitle>
-          {showToggleButton && onToggleVisibility && (
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={onToggleVisibility}
-              className="hidden lg:flex h-8 px-2"
-              title={t('hideFeedback')}
-            >
-              <PanelRightClose className="w-4 h-4" />
-            </Button>
-          )}
         </div>
         {selectedVideoId && currentVideo && !isAdminView && (
           <p className="text-xs text-muted-foreground mt-1">
@@ -376,7 +289,6 @@ export default function CommentSection({
               newComment={newComment}
               onCommentChange={handleCommentChange}
               onSubmit={handleSubmitComment}
-              loading={loading}
               selectedTimestamp={selectedTimestamp}
               onClearTimestamp={handleClearTimestamp}
               selectedVideoFps={selectedVideoFps}
@@ -420,11 +332,7 @@ export default function CommentSection({
         {/* Collapsible header for messages (mobile only) - NOW includes "Feedback & Discussion" title */}
         {mobileCollapsible && (
           <button
-            onClick={() => {
-              const newCollapsed = !isMobileCollapsed
-              setIsMobileCollapsed(newCollapsed)
-              onMobileExpandedChange?.(!newCollapsed)
-            }}
+            onClick={() => setIsMobileCollapsed(!isMobileCollapsed)}
             className="order-2 lg:hidden w-full p-3 flex items-center justify-between bg-muted/30"
           >
             <span className="text-sm font-medium flex items-center gap-2">
@@ -455,58 +363,54 @@ export default function CommentSection({
               <p className="text-muted-foreground">{t('noMessages')}</p>
             </div>
           ) : (
-            <>
-              {sortedComments.map((comment, index) => {
-                const sequenceNumber = index + 1
-                const replies = comment.replies || []
-                const video = videos.find(v => v.id === comment.videoId)
-                const fps = video?.fps || 24
-                const duration = video?.duration
-                const showTimestamp =
-                  typeof comment.timecode === 'string' &&
-                  comment.timecode.trim() !== ''
-                const timestampLabel = showTimestamp
-                  ? formatCommentTimestamp({
-                      timecode: comment.timecode,
-                      fps,
-                      videoDurationSeconds: duration,
-                      mode: timestampDisplayMode,
-                    })
-                  : null
-                const timecodeEndLabel = (comment as any).timecodeEnd
-                  ? formatCommentTimestamp({
-                      timecode: (comment as any).timecodeEnd,
-                      fps,
-                      videoDurationSeconds: duration,
-                      mode: timestampDisplayMode,
-                    })
-                  : null
-                const hasAnnotation = !!(comment as any).annotations
+            sortedComments.map((comment, index) => {
+              const sequenceNumber = index + 1
+              const replies = comment.replies || []
+              const video = videos.find(v => v.id === comment.videoId)
+              const fps = video?.fps || 24
+              const duration = video?.duration
+              const showTimestamp =
+                typeof comment.timecode === 'string' &&
+                comment.timecode.trim() !== ''
+              const timestampLabel = showTimestamp
+                ? formatCommentTimestamp({
+                    timecode: comment.timecode,
+                    fps,
+                    videoDurationSeconds: duration,
+                    mode: timestampDisplayMode,
+                  })
+                : null
+              const timecodeEndLabel = (comment as any).timecodeEnd
+                ? formatCommentTimestamp({
+                    timecode: (comment as any).timecodeEnd,
+                    fps,
+                    videoDurationSeconds: duration,
+                    mode: timestampDisplayMode,
+                  })
+                : null
+              const hasAnnotation = !!(comment as any).annotations
 
-                return (
-                  <div key={comment.id}>
-                    <MessageBubble
-                      comment={comment}
-                      isReply={false}
-                      onReply={() => handleReply(comment.id, comment.videoId)}
-                      onSeekToTimecode={handleSeekToTimecode}
-                      onDelete={isAdminView ? () => handleDeleteComment(comment.id) : undefined}
-                      formatMessageTime={formatMessageTime}
-                      commentsDisabled={commentsDisabled}
-                      sequenceNumber={sequenceNumber}
-                      replies={replies}
-                      onDeleteReply={isAdminView ? handleDeleteComment : undefined}
-                      timestampLabel={timestampLabel}
-                      timecodeEndLabel={timecodeEndLabel}
-                      hasAnnotation={hasAnnotation}
-                      shareToken={shareToken}
-                    />
-                  </div>
-                )
-              })}
-              {/* Invisible anchor for auto-scroll */}
-              <div ref={messagesEndRef} />
-            </>
+              return (
+                <div key={comment.id}>
+                  <MessageBubble
+                    comment={comment}
+                    isReply={false}
+                    onReply={() => handleReply(comment.id, comment.videoId)}
+                    onSeekToTimecode={handleSeekToTimecode}
+                    onDelete={isAdminView ? () => handleDeleteComment(comment.id) : undefined}
+                    formatMessageTime={formatMessageTime}
+                    commentsDisabled={commentsDisabled}
+                    sequenceNumber={sequenceNumber}
+                    replies={replies}
+                    onDeleteReply={isAdminView ? handleDeleteComment : undefined}
+                    timestampLabel={timestampLabel}
+                    timecodeEndLabel={timecodeEndLabel}
+                    hasAnnotation={hasAnnotation}
+                    shareToken={shareToken}
+                  />
+                </div>
+              )
+            })
           )}
         </div>
 
@@ -516,7 +420,6 @@ export default function CommentSection({
           newComment={newComment}
           onCommentChange={handleCommentChange}
           onSubmit={handleSubmitComment}
-          loading={loading}
           selectedTimestamp={selectedTimestamp}
           onClearTimestamp={handleClearTimestamp}
           selectedVideoFps={selectedVideoFps}

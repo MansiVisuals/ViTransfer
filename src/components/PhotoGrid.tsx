@@ -24,17 +24,9 @@ interface PhotoGridProps {
   /** Selection and per-photo download controls; both are hover-only, so touch screens get them from the lightbox instead */
   allowDownload?: boolean
   onDownloadPhoto?: (photoId: string) => void
-  /** More, smaller columns for a grid that shares the page with other content */
-  dense?: boolean
 }
 
-function columnsForWidth(width: number, dense: boolean): number {
-  if (dense) {
-    if (width < 640) return 3
-    if (width < 1024) return 4
-    if (width < 1536) return 6
-    return 8
-  }
+function columnsForWidth(width: number): number {
   if (width < 640) return 2
   if (width < 1024) return 3
   if (width < 1536) return 4
@@ -58,21 +50,20 @@ export default function PhotoGrid({
   onPhotoClick,
   allowDownload = false,
   onDownloadPhoto,
-  dense = false,
 }: PhotoGridProps) {
   const t = useTranslations('photos')
   const gridRef = useRef<HTMLDivElement | null>(null)
-  const [columnCount, setColumnCount] = useState(dense ? 3 : 2)
+  const [columnCount, setColumnCount] = useState(2)
 
   useEffect(() => {
     const node = gridRef.current
     if (!node) return
-    const update = () => setColumnCount(columnsForWidth(node.clientWidth, dense))
+    const update = () => setColumnCount(columnsForWidth(node.clientWidth))
     update()
     const observer = new ResizeObserver(update)
     observer.observe(node)
     return () => observer.disconnect()
-  }, [dense])
+  }, [])
 
   // Greedy shortest-column placement keeps the reading order left to right and
   // stays stable while further pages are appended.
@@ -87,7 +78,7 @@ export default function PhotoGrid({
   }, [photos, columnCount])
 
   const selecting = selectedIds.size > 0
-  const gap = dense ? 'gap-1.5' : 'gap-1.5 sm:gap-3'
+  const gap = 'gap-1.5 sm:gap-3'
 
   return (
     <div ref={gridRef} className={cn('flex', gap)}>

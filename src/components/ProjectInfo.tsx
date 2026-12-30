@@ -17,10 +17,10 @@ import {
 import { VideoAssetDownloadModal } from './VideoAssetDownloadModal'
 import { getAccessToken } from '@/lib/token-store'
 import { cn } from '@/lib/utils'
+import { triggerDownload } from '@/lib/trigger-download'
 
 interface ProjectInfoProps {
   selectedVideo: Video & { name?: string; approved?: boolean; downloadUrl?: string; cleanPreview720Path?: string | null; cleanPreview1080Path?: string | null; cleanPreview2160Path?: string | null }
-  displayLabel: string
   isVideoApproved: boolean
   projectId: string
   projectTitle?: string
@@ -29,11 +29,10 @@ interface ProjectInfoProps {
   isPasswordProtected?: boolean
   watermarkEnabled?: boolean
   defaultQuality: '720p' | '1080p' | '2160p'
-  onApprove?: () => Promise<void>
+  allowApprove?: boolean
   isAdmin?: boolean
   clientCanApprove?: boolean
   isGuest?: boolean
-  onDownload?: () => void
   hideDownloadButton?: boolean
   allowAssetDownload?: boolean
   shareToken?: string | null
@@ -47,7 +46,6 @@ interface ProjectInfoProps {
 
 export default function ProjectInfo({
   selectedVideo,
-  displayLabel: _displayLabel,
   isVideoApproved,
   projectId,
   projectTitle,
@@ -56,7 +54,7 @@ export default function ProjectInfo({
   isPasswordProtected,
   watermarkEnabled = true,
   defaultQuality,
-  onApprove,
+  allowApprove = false,
   isAdmin = false,
   clientCanApprove = true,
   isGuest = false,
@@ -75,7 +73,6 @@ export default function ProjectInfo({
   const [loading, setLoading] = useState(false)
   const [showDownloadModal, setShowDownloadModal] = useState(false)
   const [hasAssets, setHasAssets] = useState(false)
-  const [_checkingAssets, setCheckingAssets] = useState(false)
   const [showShortcutsDialog, setShowShortcutsDialog] = useState(false)
 
   const t = useTranslations('videos')
@@ -90,17 +87,6 @@ export default function ProjectInfo({
     return headers
   }
 
-  const triggerDownload = (url: string) => {
-    const link = document.createElement('a')
-    link.href = url
-    link.download = ''
-    link.rel = 'noopener'
-    link.style.display = 'none'
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
-  }
-
   const handleDownload = async () => {
     const downloadUrl = (selectedVideo as any).downloadUrl
     if (!downloadUrl) {
@@ -109,8 +95,6 @@ export default function ProjectInfo({
     }
 
     if (allowAssetDownload && !isGuest && !isAdmin) {
-      setCheckingAssets(true)
-
       const authHeaders = buildAuthHeaders(shareToken)
       fetch(`/api/videos/${selectedVideo.id}/assets`, {
         headers: authHeaders,
@@ -121,7 +105,6 @@ export default function ProjectInfo({
             if (data.assets && data.assets.length > 0) {
               setHasAssets(true)
               setShowDownloadModal(true)
-              setCheckingAssets(false)
               return true
             }
           }
@@ -131,7 +114,6 @@ export default function ProjectInfo({
           return false
         })
         .then((hasAssets) => {
-          setCheckingAssets(false)
           if (!hasAssets) {
             triggerDownload(downloadUrl)
           }
@@ -246,7 +228,7 @@ export default function ProjectInfo({
         {/* Right: Action Buttons */}
         <div className="flex gap-2 flex-shrink-0">
           {/* Approve Button - Only show when not approved and approval is allowed */}
-          {!isVideoApproved && onApprove && (isAdmin || clientCanApprove) && (
+          {!isVideoApproved && allowApprove && (isAdmin || clientCanApprove) && (
             <Button
               data-tutorial="approve-btn"
               onClick={() => setShowApprovalConfirm(true)}
@@ -434,7 +416,6 @@ export default function ProjectInfo({
           isOpen={showDownloadModal}
           onClose={() => setShowDownloadModal(false)}
           shareToken={shareToken}
-          isAdmin={isAdmin}
         />
       )}
     </div>

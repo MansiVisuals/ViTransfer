@@ -19,7 +19,9 @@ import {
   getUploadMetadata,
   storeUploadMetadata,
   clearUploadMetadata,
+  isStaleResumeError,
 } from '@/lib/tus-context'
+import { checkVideoFileHeader, looksLikeVideoFile } from '@/lib/video-header'
 import { useStorageProvider } from '@/components/StorageConfigProvider'
 import { useS3MultipartUpload } from '@/hooks/useS3MultipartUpload'
 
@@ -28,19 +30,22 @@ interface PendingUpload {
   file: File
   videoName: string
   versionLabel: string
-  status: 'pending' | 'uploading' | 'completed' | 'error'
+  status: 'pending' | 'queued' | 'uploading' | 'completed' | 'error'
   progress: number
   speed: number
   error?: string
-  videoId?: string
   paused?: boolean
 }
+
+// Uploads running at once; the rest of a batch waits as queued. A paused upload keeps its slot.
+const MAX_CONCURRENT_UPLOADS = 3
 
 interface VideoUploadModalProps {
   isOpen: boolean
   onClose: () => void
   projectId: string
-  onUploadComplete: (videoName: string, videoId: string) => void
+  /** Called when the video list changed: an upload finished or a cancelled one was removed */
+  onUploadComplete: () => void
   /** Files dropped onto the section before the modal opened — queued once per open */
   initialFiles?: File[]
 }
@@ -58,6 +63,12 @@ export function VideoUploadModal({ isOpen, onClose, projectId, onUploadComplete,
   const s3UploadKeys = useRef<Map<string, string>>(new Map())
   // Prevent infinite loops: auto-recover stale resume metadata at most once per item
   const autoRecoveryAttempted = useRef<Set<string>>(new Set())
+  // Video record per uploading item, deleted when that item is cancelled
+  const videoIds = useRef<Map<string, string>>(new Map())
+  // Lets an upload that is still awaiting a request see that its row was removed
+  const removedIds = useRef<Set<string>>(new Set())
+  // Queued rows already handed to startUpload, so no row is ever started twice
+  const launchedIds = useRef<Set<string>>(new Set())
 
   // Maximum length for video names (fits comfortably in modal)
   const MAX_VIDEO_NAME_LENGTH = 50
@@ -82,49 +93,6 @@ export function VideoUploadModal({ isOpen, onClose, projectId, onUploadComplete,
     return baseName.substring(0, MAX_VIDEO_NAME_LENGTH)
   }
 
-  // Validate video file format
-  const validateVideoFile = async (file: File): Promise<{ valid: boolean; error?: string }> => {
-    if (file.size === 0) {
-      return { valid: false, error: t('fileEmpty') }
-    }
-
-    try {
-      const headerBytes = await new Promise<Uint8Array>((resolve, reject) => {
-        const reader = new FileReader()
-        reader.onload = (e) => {
-          if (e.target?.result) {
-            resolve(new Uint8Array(e.target.result as ArrayBuffer))
-          } else {
-            reject(new Error('Failed to read file'))
-          }
-        }
-        reader.onerror = () => reject(new Error('Failed to read file'))
-        reader.readAsArrayBuffer(file.slice(0, 12))
-      })
-
-      if (headerBytes.length < 12) {
-        return { valid: false, error: t('fileTooSmall') }
-      }
-
-      const ftypSignature = String.fromCharCode(...headerBytes.subarray(4, 8))
-      if (ftypSignature === 'ftyp') return { valid: true }
-
-      const mdatSignature = String.fromCharCode(...headerBytes.subarray(4, 8))
-      if (mdatSignature === 'mdat') return { valid: true }
-
-      const validAtoms = ['wide', 'free', 'moov']
-      const atomType = String.fromCharCode(...headerBytes.subarray(4, 8))
-      if (validAtoms.includes(atomType)) return { valid: true }
-
-      return {
-        valid: false,
-        error: t('invalidVideoShort')
-      }
-    } catch {
-      return { valid: false, error: t('failedToRead') }
-    }
-  }
-
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault()
     e.stopPropagation()
@@ -142,12 +110,12 @@ export function VideoUploadModal({ isOpen, onClose, projectId, onUploadComplete,
     e.stopPropagation()
     setIsDragging(false)
 
-    const files = Array.from(e.dataTransfer.files).filter(f => f.type.startsWith('video/'))
+    const files = Array.from(e.dataTransfer.files).filter(looksLikeVideoFile)
     addFiles(files)
   }
 
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files || []).filter(f => f.type.startsWith('video/'))
+    const files = Array.from(e.target.files || []).filter(looksLikeVideoFile)
     addFiles(files)
     if (fileInputRef.current) {
       fileInputRef.current.value = ''
@@ -178,7 +146,11 @@ export function VideoUploadModal({ isOpen, onClose, projectId, onUploadComplete,
     }
   })
 
-  const handleRemove = (id: string) => {
+  const handleRemove = async (id: string) => {
+    const item = pendingUploads.find(u => u.id === id)
+    removedIds.current.add(id)
+    setPendingUploads(prev => prev.filter(u => u.id !== id))
+
     const tusUpload = uploadRefs.current.get(id)
     if (tusUpload) {
       tusUpload.abort(true)
@@ -186,10 +158,23 @@ export function VideoUploadModal({ isOpen, onClose, projectId, onUploadComplete,
     }
     const s3Key = s3UploadKeys.current.get(id)
     if (s3Key) {
-      abortS3Upload(s3Key)
       s3UploadKeys.current.delete(id)
+      await abortS3Upload(s3Key)
     }
-    setPendingUploads(prev => prev.filter(u => u.id !== id))
+
+    // A failed row keeps its record and resume data so the file can be retried later
+    if (!item || item.status !== 'uploading') return
+
+    clearUploadMetadata(item.file)
+    clearTUSFingerprint(item.file)
+    clearFileContext(item.file)
+
+    const videoId = videoIds.current.get(id)
+    if (videoId) {
+      videoIds.current.delete(id)
+      try { await apiDelete(`/api/videos/${videoId}`) } catch {}
+      onUploadComplete()
+    }
   }
 
   const handleUpdateName = (id: string, newName: string) => {
@@ -204,6 +189,9 @@ export function VideoUploadModal({ isOpen, onClose, projectId, onUploadComplete,
 
   const startUpload = async (uploadItem: PendingUpload) => {
     const { id, file, videoName, versionLabel } = uploadItem
+    const wasRemoved = () => removedIds.current.has(id)
+
+    if (wasRemoved()) return
 
     if (!videoName.trim()) {
       setPendingUploads(prev => prev.map(u =>
@@ -221,10 +209,17 @@ export function VideoUploadModal({ isOpen, onClose, projectId, onUploadComplete,
     ))
 
     try {
-      // Validate file
-      const validation = await validateVideoFile(file)
-      if (!validation.valid) {
-        throw new Error(validation.error || 'Invalid video file')
+      const headerCheck = await checkVideoFileHeader(file)
+      if (wasRemoved()) return
+
+      if (headerCheck !== 'valid') {
+        const headerErrors = {
+          empty: t('fileEmpty'),
+          tooSmall: t('fileTooSmall'),
+          invalid: t('invalidVideoShort'),
+          unreadable: t('failedToRead'),
+        }
+        throw new Error(headerErrors[headerCheck])
       }
 
       // Check context and create video record
@@ -254,9 +249,17 @@ export function VideoUploadModal({ isOpen, onClose, projectId, onUploadComplete,
           versionLabel: trimmedVersionLabel,
           originalFileName: file.name,
           originalFileSize: file.size,
+          mimeType: file.type || undefined,
           name: trimmedVideoName,
         })
         videoId = response.videoId
+
+        if (wasRemoved()) {
+          try { await apiDelete(`/api/videos/${videoId}`) } catch {}
+          onUploadComplete()
+          return
+        }
+
         createdVideoRecord = true
 
         storeUploadMetadata(file, {
@@ -267,9 +270,7 @@ export function VideoUploadModal({ isOpen, onClose, projectId, onUploadComplete,
         })
       }
 
-      setPendingUploads(prev => prev.map(u =>
-        u.id === id ? { ...u, videoId } : u
-      ))
+      videoIds.current.set(id, videoId)
 
       if (storageProvider === 's3') {
         // ── S3 direct multipart upload ────────────────────────────────────────
@@ -303,22 +304,20 @@ export function VideoUploadModal({ isOpen, onClose, projectId, onUploadComplete,
               clearUploadMetadata(file)
               autoRecoveryAttempted.current.delete(id)
               s3UploadKeys.current.delete(id)
+              videoIds.current.delete(id)
               setPendingUploads(prev => prev.map(u =>
-                u.id === id ? { ...u, status: 'completed', progress: 100 } : u
+                u.id === id ? { ...u, status: 'completed', progress: 100, paused: false } : u
               ))
-              onUploadComplete(trimmedVideoName, videoId)
+              onUploadComplete()
             },
             onError: async (err) => {
               const hasAutoRecoveryAttempted = autoRecoveryAttempted.current.has(id)
-              const staleResumeError =
-                canResumeExisting &&
-                (err.message.includes('Video record not found') ||
-                  err.message.includes('Video is not in UPLOADING state') ||
-                  err.message.includes('Video is no longer in UPLOADING state'))
+              const staleResumeError = canResumeExisting && isStaleResumeError(null, err.message)
 
               if (staleResumeError) {
                 clearUploadMetadata(file)
                 clearTUSFingerprint(file)
+                videoIds.current.delete(id)
 
                 if (!hasAutoRecoveryAttempted) {
                   autoRecoveryAttempted.current.add(id)
@@ -331,7 +330,6 @@ export function VideoUploadModal({ isOpen, onClose, projectId, onUploadComplete,
                         progress: 0,
                         speed: 0,
                         error: undefined,
-                        videoId: undefined,
                         paused: false,
                       }
                       : u
@@ -348,12 +346,14 @@ export function VideoUploadModal({ isOpen, onClose, projectId, onUploadComplete,
                 clearTUSFingerprint(file)
               }
               s3UploadKeys.current.delete(id)
+              videoIds.current.delete(id)
               setPendingUploads(prev => prev.map(u =>
                 u.id === id
                   ? {
                     ...u,
                     status: 'error',
                     error: staleResumeError ? t('uploadExpired') : err.message,
+                    paused: false,
                   }
                   : u
               ))
@@ -422,25 +422,29 @@ export function VideoUploadModal({ isOpen, onClose, projectId, onUploadComplete,
           autoRecoveryAttempted.current.delete(id)
           resetTusAuthRetry(tusRef.current)
           uploadRefs.current.delete(id)
+          videoIds.current.delete(id)
 
           setPendingUploads(prev => prev.map(u =>
-            u.id === id ? { ...u, status: 'completed', progress: 100 } : u
+            u.id === id ? { ...u, status: 'completed', progress: 100, paused: false } : u
           ))
 
           // Notify parent that this upload is complete
-          onUploadComplete(trimmedVideoName, videoId)
+          onUploadComplete()
         },
 
         onError: async (error) => {
           let errorMessage = getTusUploadErrorMessage(error)
           const hasAutoRecoveryAttempted = autoRecoveryAttempted.current.has(id)
 
-          const statusCode = (error as any)?.originalResponse?.getStatus?.()
-          const staleResumeError = canResumeExisting && (statusCode === 404 || statusCode === 410)
+          const originalResponse = (error as any)?.originalResponse
+          const statusCode = originalResponse?.getStatus?.()
+          const errorText = `${(error as any)?.message || ''}\n${originalResponse?.getBody?.() || ''}`
+          const staleResumeError = canResumeExisting && isStaleResumeError(statusCode, errorText)
 
           if (staleResumeError) {
             clearUploadMetadata(file)
             clearTUSFingerprint(file)
+            videoIds.current.delete(id)
 
             if (!hasAutoRecoveryAttempted) {
               autoRecoveryAttempted.current.add(id)
@@ -454,7 +458,6 @@ export function VideoUploadModal({ isOpen, onClose, projectId, onUploadComplete,
                     progress: 0,
                     speed: 0,
                     error: undefined,
-                    videoId: undefined,
                     paused: false,
                   }
                   : u
@@ -475,8 +478,9 @@ export function VideoUploadModal({ isOpen, onClose, projectId, onUploadComplete,
 
           resetTusAuthRetry(tusRef.current)
           uploadRefs.current.delete(id)
+          videoIds.current.delete(id)
           setPendingUploads(prev => prev.map(u =>
-            u.id === id ? { ...u, status: 'error', error: errorMessage } : u
+            u.id === id ? { ...u, status: 'error', error: errorMessage, paused: false } : u
           ))
         },
       })
@@ -488,15 +492,31 @@ export function VideoUploadModal({ isOpen, onClose, projectId, onUploadComplete,
         upload.resumeFromPreviousUpload(previousUploads[0])
       }
 
+      if (wasRemoved()) return
+
       uploadRefs.current.set(id, upload)
       upload.start()
 
     } catch (error) {
+      videoIds.current.delete(id)
       setPendingUploads(prev => prev.map(u =>
         u.id === id ? { ...u, status: 'error', error: error instanceof Error ? error.message : t('uploadFailed') } : u
       ))
     }
   }
+
+  // Starts queued uploads as slots free up
+  useEffect(() => {
+    const freeSlots = MAX_CONCURRENT_UPLOADS - pendingUploads.filter(u => u.status === 'uploading').length
+    if (freeSlots <= 0) return
+    pendingUploads
+      .filter(u => u.status === 'queued' && !launchedIds.current.has(u.id))
+      .slice(0, freeSlots)
+      .forEach(item => {
+        launchedIds.current.add(item.id)
+        void startUpload(item)
+      })
+  })
 
   const handlePauseResume = (id: string) => {
     const item = pendingUploads.find(u => u.id === id)
@@ -534,21 +554,23 @@ export function VideoUploadModal({ isOpen, onClose, projectId, onUploadComplete,
   }
 
   const handleStartAll = () => {
-    const pendingItems = pendingUploads.filter(u => u.status === 'pending' && u.videoName.trim())
-    pendingItems.forEach(item => startUpload(item))
+    setPendingUploads(prev => prev.map(u =>
+      u.status === 'pending' && u.videoName.trim() ? { ...u, status: 'queued' } : u
+    ))
   }
 
   const handleRetry = (id: string) => {
-    const item = pendingUploads.find(u => u.id === id)
-    if (item) {
-      autoRecoveryAttempted.current.delete(id)
-      startUpload(item)
-    }
+    autoRecoveryAttempted.current.delete(id)
+    launchedIds.current.delete(id)
+    setPendingUploads(prev => prev.map(u =>
+      u.id === id && u.status === 'error' ? { ...u, status: 'queued', error: undefined } : u
+    ))
   }
+
+  const hasActiveUploads = pendingUploads.some(u => u.status === 'uploading' || u.status === 'queued')
 
   const handleClose = () => {
     // Only allow close if no uploads are in progress
-    const hasActiveUploads = pendingUploads.some(u => u.status === 'uploading')
     if (hasActiveUploads) return
 
     // Clean up completed uploads from the list
@@ -556,7 +578,6 @@ export function VideoUploadModal({ isOpen, onClose, projectId, onUploadComplete,
     onClose()
   }
 
-  const hasActiveUploads = pendingUploads.some(u => u.status === 'uploading')
   const hasPendingItems = pendingUploads.some(u => u.status === 'pending' && u.videoName.trim())
   const allCompleted = pendingUploads.length > 0 && pendingUploads.every(u => u.status === 'completed')
 
@@ -639,7 +660,7 @@ export function VideoUploadModal({ isOpen, onClose, projectId, onUploadComplete,
                           disabled={upload.status !== 'pending'}
                           maxLength={MAX_VIDEO_NAME_LENGTH}
                         />
-                        {upload.status === 'pending' && (
+                        {(upload.status === 'pending' || upload.status === 'queued') && (
                           <Button
                             variant="ghost"
                             size="icon"
@@ -666,6 +687,10 @@ export function VideoUploadModal({ isOpen, onClose, projectId, onUploadComplete,
                         <span title={upload.file.name}>{truncateFilename(upload.file.name, MAX_FILENAME_DISPLAY_LENGTH)}</span>
                         <span> ({formatFileSize(upload.file.size)})</span>
                       </div>
+
+                      {upload.status === 'queued' && (
+                        <p className="text-xs text-muted-foreground">{t('queued')}</p>
+                      )}
 
                       {/* Progress bar */}
                       {(upload.status === 'uploading' || upload.status === 'completed') && (

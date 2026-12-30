@@ -11,8 +11,6 @@ import VideoComparisonSlider from './VideoComparisonSlider'
 interface VideoComparisonProps {
   videoVersions: Video[]
   defaultQuality?: '720p' | '1080p' | '2160p'
-  defaultVersionA?: number
-  defaultVersionB?: number
   timestampDisplayMode?: 'TIMECODE' | 'AUTO'
   onClose: () => void
 }
@@ -30,8 +28,6 @@ function getVideoUrl(video: Video, quality: '720p' | '1080p' | '2160p'): string 
 export default function VideoComparison({
   videoVersions,
   defaultQuality = '720p',
-  defaultVersionA,
-  defaultVersionB,
   timestampDisplayMode = 'TIMECODE',
   onClose,
 }: VideoComparisonProps) {
@@ -39,15 +35,8 @@ export default function VideoComparison({
   const sorted = [...videoVersions].sort((a, b) => a.version - b.version)
 
   // Default: A = second-to-last (previous), B = last (latest)
-  const initialA = defaultVersionA !== undefined
-    ? sorted.findIndex(v => v.version === defaultVersionA)
-    : Math.max(0, sorted.length - 2)
-  const initialB = defaultVersionB !== undefined
-    ? sorted.findIndex(v => v.version === defaultVersionB)
-    : sorted.length - 1
-
-  const [versionAIndex, setVersionAIndex] = useState(Math.max(0, initialA))
-  const [versionBIndex, setVersionBIndex] = useState(Math.max(0, initialB))
+  const [versionAIndex, setVersionAIndex] = useState(Math.max(0, sorted.length - 2))
+  const [versionBIndex, setVersionBIndex] = useState(Math.max(0, sorted.length - 1))
   const [mode, setMode] = useState<'side-by-side' | 'slider'>('side-by-side')
   const [isPlaying, setIsPlaying] = useState(false)
   const [currentTime, setCurrentTime] = useState(0)
@@ -58,7 +47,6 @@ export default function VideoComparison({
 
   const videoRefA = useRef<HTMLVideoElement | null>(null)
   const videoRefB = useRef<HTMLVideoElement | null>(null)
-  const containerRef = useRef<HTMLDivElement>(null)
   const currentTimeRef = useRef(0)
   const videoFpsRef = useRef(24)
   const videoDurationRef = useRef(0)
@@ -135,7 +123,8 @@ export default function VideoComparison({
     stepFrameRef.current(direction)
   }, [])
 
-  // A's timeupdate drives the UI timeline only — no sync logic
+  // A's timeupdate drives the UI timeline only — no sync logic.
+  // Switching mode mounts new video elements, so the listeners follow it.
   useEffect(() => {
     const a = videoRefA.current
     if (!a) return
@@ -180,7 +169,7 @@ export default function VideoComparison({
       a.removeEventListener('pause', onPause)
       a.removeEventListener('ended', onEnded)
     }
-  }, [videoUrlA])
+  }, [videoUrlA, mode])
 
   // Handle metadata load — set duration, apply speed
   const handleLoadedMetadata = useCallback(() => {
@@ -280,15 +269,17 @@ export default function VideoComparison({
     }
   }, [])
 
-  // Reset time and reload videos when versions or mode change
+  // Reset time when versions or mode change; a new src or element loads by itself
   useEffect(() => {
     const a = videoRefA.current
     const b = videoRefB.current
-    if (a) { a.pause(); a.currentTime = 0; a.load() }
-    if (b) { b.pause(); b.currentTime = 0; b.load() }
+    if (a) { a.pause(); a.currentTime = 0 }
+    if (b) { b.pause(); b.currentTime = 0 }
     setCurrentTime(0)
     currentTimeRef.current = 0
-    setVideoDuration(0)
+    // A side that kept its source fires no new loadedmetadata, so take its duration here
+    const loadedDuration = a?.duration || b?.duration || 0
+    setVideoDuration(loadedDuration !== Infinity ? loadedDuration : 0)
     setIsPlaying(false)
   }, [versionAIndex, versionBIndex, mode])
 
@@ -369,7 +360,6 @@ export default function VideoComparison({
 
       {/* Video Area */}
       <div
-        ref={containerRef}
         className="flex-1 min-h-0 flex flex-col p-2 sm:p-4"
         onClick={() => { setShowSelectorA(false); setShowSelectorB(false) }}
       >

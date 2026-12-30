@@ -1,11 +1,10 @@
 'use client'
 
-import { useState, useRef, useEffect } from 'react'
+import { useState, useRef, useEffect, useId } from 'react'
 import { useTranslations } from 'next-intl'
 import { Button } from './ui/button'
 import { Input } from './ui/input'
 import { Label } from './ui/label'
-import { useRouter } from 'next/navigation'
 import { Upload, Pause, Play, X } from 'lucide-react'
 import * as tus from 'tus-js-client'
 import { formatFileSize } from '@/lib/utils'
@@ -20,26 +19,32 @@ import {
   getUploadMetadata,
   storeUploadMetadata,
   clearUploadMetadata,
+  isStaleResumeError,
 } from '@/lib/tus-context'
+import { checkVideoFileHeader, looksLikeVideoFile } from '@/lib/video-header'
 import { useS3MultipartUpload } from '@/hooks/useS3MultipartUpload'
 import { useStorageProvider } from '@/components/StorageConfigProvider'
 
 interface VideoUploadProps {
   projectId: string
   videoName: string // Required video name for multi-video support
-  onUploadComplete?: () => void // Callback when upload completes successfully
+  onUploadComplete?: () => void // Called when the video list changed: an upload finished or a cancelled one was removed
   initialFile?: File | null // Pre-selected file from drag & drop
+  onActiveChange?: (active: boolean) => void // Reports whether an upload is running or paused
 }
 
-export default function VideoUpload({ projectId, videoName, onUploadComplete, initialFile }: VideoUploadProps) {
+export default function VideoUpload({ projectId, videoName, onUploadComplete, initialFile, onActiveChange }: VideoUploadProps) {
   const t = useTranslations('videos')
   const tc = useTranslations('common')
-  const router = useRouter()
+  const fieldId = useId()
   const fileInputRef = useRef<HTMLInputElement>(null)
   const uploadRef = useRef<tus.Upload | null>(null)
   const videoIdRef = useRef<string | null>(null)
   const s3UploadKey = useRef<string | null>(null)
-  const { startUpload: startS3Upload, abortUpload: abortS3Upload } = useS3MultipartUpload()
+  // Bumped on every start and cancel, so an attempt can tell it was cancelled while awaiting
+  const attemptRef = useRef(0)
+  const onActiveChangeRef = useRef(onActiveChange)
+  const { startUpload: startS3Upload, abortUpload: abortS3Upload, pauseUpload: pauseS3Upload, resumeUpload: resumeS3Upload } = useS3MultipartUpload()
   const storageProvider = useStorageProvider()
 
   const [file, setFile] = useState<File | null>(initialFile || null)
@@ -56,6 +61,16 @@ export default function VideoUpload({ projectId, videoName, onUploadComplete, in
       setFile(initialFile)
     }
   }, [initialFile])
+
+  useEffect(() => {
+    onActiveChangeRef.current = onActiveChange
+  }, [onActiveChange])
+
+  useEffect(() => {
+    if (!uploading) return
+    onActiveChangeRef.current?.(true)
+    return () => onActiveChangeRef.current?.(false)
+  }, [uploading])
 
   // Warn before leaving page if upload is in progress
   useEffect(() => {
@@ -74,61 +89,6 @@ export default function VideoUpload({ projectId, videoName, onUploadComplete, in
     }
   }, [uploading, paused])
 
-  async function validateVideoFile(file: File): Promise<{ valid: boolean; error?: string }> {
-    if (file.size === 0) {
-      return { valid: false, error: t('fileEmpty') }
-    }
-
-    // Read first 12 bytes to check for MP4/MOV signature
-    try {
-      const headerBytes = await new Promise<Uint8Array>((resolve, reject) => {
-        const reader = new FileReader()
-        reader.onload = (e) => {
-          if (e.target?.result) {
-            resolve(new Uint8Array(e.target.result as ArrayBuffer))
-          } else {
-            reject(new Error('Failed to read file'))
-          }
-        }
-        reader.onerror = () => reject(new Error('Failed to read file'))
-        reader.readAsArrayBuffer(file.slice(0, 12))
-      })
-
-      // Check for valid MP4/MOV file signature
-      // MP4 files start with: 00 00 00 XX 66 74 79 70 (ftyp atom)
-      // where XX is the size of the atom (typically 18-20 bytes)
-      if (headerBytes.length < 12) {
-        return { valid: false, error: t('fileTooSmall') }
-      }
-
-      // Check for ftyp atom at position 4-8
-      const ftypSignature = String.fromCharCode(...headerBytes.subarray(4, 8))
-
-      if (ftypSignature === 'ftyp') {
-        return { valid: true }
-      }
-
-      // Also check for mdat atom (some MP4s start with this)
-      const mdatSignature = String.fromCharCode(...headerBytes.subarray(4, 8))
-      if (mdatSignature === 'mdat') {
-        return { valid: true }
-      }
-
-      const validAtoms = ['wide', 'free', 'moov']
-      const atomType = String.fromCharCode(...headerBytes.subarray(4, 8))
-      if (validAtoms.includes(atomType)) {
-        return { valid: true }
-      }
-
-      return {
-        valid: false,
-        error: t('invalidVideo')
-      }
-    } catch (err) {
-      return { valid: false, error: t('failedToRead') }
-    }
-  }
-
   async function handleUpload() {
     if (!file) return
 
@@ -141,15 +101,26 @@ export default function VideoUpload({ projectId, videoName, onUploadComplete, in
     const trimmedVersionLabel = versionLabel.trim()
     const contextKey = `${projectId}:${trimmedVideoName}:${trimmedVersionLabel || 'auto'}`
 
+    const attempt = ++attemptRef.current
+    const wasCancelled = () => attempt !== attemptRef.current
+
     setUploading(true)
+    setPaused(false)
     setProgress(0)
     setError(null)
 
     try {
-      const validation = await validateVideoFile(file)
+      const headerCheck = await checkVideoFileHeader(file)
+      if (wasCancelled()) return
 
-      if (!validation.valid) {
-        throw new Error(validation.error || 'Invalid video file')
+      if (headerCheck !== 'valid') {
+        const headerErrors = {
+          empty: t('fileEmpty'),
+          tooSmall: t('fileTooSmall'),
+          invalid: t('invalidVideo'),
+          unreadable: t('failedToRead'),
+        }
+        throw new Error(headerErrors[headerCheck])
       }
 
       ensureFreshUploadOnContextChange(file, contextKey)
@@ -177,8 +148,16 @@ export default function VideoUpload({ projectId, videoName, onUploadComplete, in
           versionLabel: trimmedVersionLabel,
           originalFileName: file.name,
           originalFileSize: file.size,
+          mimeType: file.type || undefined,
           name: trimmedVideoName, // Include video name for multi-video support
         })
+
+        if (wasCancelled()) {
+          try { await apiDelete(`/api/videos/${videoId}`) } catch {}
+          onUploadComplete?.()
+          return
+        }
+
         videoIdRef.current = videoId
         createdVideoRecord = true
 
@@ -217,6 +196,7 @@ export default function VideoUpload({ projectId, videoName, onUploadComplete, in
             },
             onSuccess: () => {
               setUploading(false)
+              setPaused(false)
               setProgress(100)
               clearFileContext(file)
               clearUploadMetadata(file)
@@ -224,17 +204,24 @@ export default function VideoUpload({ projectId, videoName, onUploadComplete, in
               setVersionLabel('')
               s3UploadKey.current = null
               videoIdRef.current = null
-              router.refresh()
               onUploadComplete?.()
             },
             onError: async (err) => {
-              if (createdVideoRecord && videoIdRef.current) {
+              let errorMessage = err.message
+
+              if (canResumeExisting && isStaleResumeError(null, err.message)) {
+                clearUploadMetadata(file)
+                clearTUSFingerprint(file)
+                videoIdRef.current = null
+                errorMessage = t('uploadExpired')
+              } else if (createdVideoRecord && videoIdRef.current) {
                 try { await apiDelete(`/api/videos/${videoIdRef.current}`) } catch {}
                 videoIdRef.current = null
                 clearUploadMetadata(file)
               }
-              setError(err.message)
+              setError(errorMessage)
               setUploading(false)
+              setPaused(false)
               s3UploadKey.current = null
             },
           },
@@ -300,6 +287,7 @@ export default function VideoUpload({ projectId, videoName, onUploadComplete, in
 
           onSuccess: () => {
             setUploading(false)
+            setPaused(false)
             setProgress(100)
 
             clearFileContext(file)
@@ -311,17 +299,18 @@ export default function VideoUpload({ projectId, videoName, onUploadComplete, in
             setVersionLabel('')
             uploadRef.current = null
             videoIdRef.current = null
-            router.refresh()
             onUploadComplete?.()
           },
 
           onError: async (error) => {
             let errorMessage = getTusUploadErrorMessage(error)
 
-            const statusCode = (error as any)?.originalResponse?.getStatus?.()
+            const originalResponse = (error as any)?.originalResponse
+            const statusCode = originalResponse?.getStatus?.()
+            const errorText = `${(error as any)?.message || ''}\n${originalResponse?.getBody?.() || ''}`
 
             // If we tried to resume an old session and it's gone, clear local resume data
-            if (canResumeExisting && (statusCode === 404 || statusCode === 410)) {
+            if (canResumeExisting && isStaleResumeError(statusCode, errorText)) {
               clearUploadMetadata(file)
               clearTUSFingerprint(file)
               errorMessage = t('uploadExpired')
@@ -337,6 +326,7 @@ export default function VideoUpload({ projectId, videoName, onUploadComplete, in
 
           setError(errorMessage)
           setUploading(false)
+          setPaused(false)
           resetTusAuthRetry(uploadRef.current)
           uploadRef.current = null
         },
@@ -351,18 +341,34 @@ export default function VideoUpload({ projectId, videoName, onUploadComplete, in
         clearTUSFingerprint(file)
       }
 
+      if (wasCancelled()) return
+
       uploadRef.current = upload
 
       upload.start()
       } // end TUS else block
 
     } catch (error) {
+      if (wasCancelled()) return
       setError(error instanceof Error ? error.message : 'Upload failed')
       setUploading(false)
     }
   }
 
   function handlePauseResume() {
+    if (storageProvider === 's3') {
+      if (!s3UploadKey.current) return
+
+      if (paused) {
+        resumeS3Upload(s3UploadKey.current)
+        setPaused(false)
+      } else {
+        pauseS3Upload(s3UploadKey.current)
+        setPaused(true)
+      }
+      return
+    }
+
     if (!uploadRef.current) return
 
     if (paused) {
@@ -375,6 +381,8 @@ export default function VideoUpload({ projectId, videoName, onUploadComplete, in
   }
 
   async function handleCancel() {
+    attemptRef.current += 1
+
     if (storageProvider === 's3') {
       if (s3UploadKey.current) {
         await abortS3Upload(s3UploadKey.current)
@@ -391,7 +399,7 @@ export default function VideoUpload({ projectId, videoName, onUploadComplete, in
       try {
         await apiDelete(`/api/videos/${videoIdRef.current}`)
         videoIdRef.current = null
-        router.refresh()
+        onUploadComplete?.()
       } catch {}
     }
 
@@ -428,7 +436,7 @@ export default function VideoUpload({ projectId, videoName, onUploadComplete, in
 
     if (!uploading && e.dataTransfer.files.length > 0) {
       const droppedFile = e.dataTransfer.files[0]
-      if (droppedFile.type.startsWith('video/')) {
+      if (looksLikeVideoFile(droppedFile)) {
         setFile(droppedFile)
       } else {
         setError(t('dropVideoHere'))
@@ -458,9 +466,9 @@ export default function VideoUpload({ projectId, videoName, onUploadComplete, in
 
       {/* Version Label */}
       <div className="space-y-2">
-        <Label htmlFor="versionLabel">{t('versionLabel')}</Label>
+        <Label htmlFor={`${fieldId}-versionLabel`}>{t('versionLabel')}</Label>
         <Input
-          id="versionLabel"
+          id={`${fieldId}-versionLabel`}
           value={versionLabel}
           onChange={(e) => setVersionLabel(e.target.value)}
           placeholder={t('versionLabelPlaceholder')}
@@ -470,11 +478,11 @@ export default function VideoUpload({ projectId, videoName, onUploadComplete, in
 
       {/* File Selection */}
       <div className="space-y-2">
-        <Label htmlFor="file">{t('videoFile')}</Label>
+        <Label htmlFor={`${fieldId}-file`}>{t('videoFile')}</Label>
         <div className="flex items-center gap-2">
           <Input
             ref={fileInputRef}
-            id="file"
+            id={`${fieldId}-file`}
             type="file"
             accept="video/*"
             onChange={(e) => setFile(e.target.files?.[0] || null)}

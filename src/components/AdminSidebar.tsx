@@ -14,6 +14,9 @@ import { useTranslations } from 'next-intl'
 
 const COLLAPSED_KEY = 'adminSidebarCollapsed'
 
+// Dispatched on window after the settings page saves, so the nav reflects the new settings
+export const ADMIN_SETTINGS_SAVED_EVENT = 'adminSettingsSaved'
+
 // The rail renders md-and-up only and the drawer below md, so neither needs
 // responsive label classes — each is handed showLabels directly.
 const itemBase = 'flex items-center gap-3 rounded-lg py-2 text-sm font-medium transition-all duration-200'
@@ -135,6 +138,8 @@ export default function AdminSidebar() {
     }
 
     fetchSecuritySettings()
+    window.addEventListener(ADMIN_SETTINGS_SAVED_EVENT, fetchSecuritySettings)
+    return () => window.removeEventListener(ADMIN_SETTINGS_SAVED_EVENT, fetchSecuritySettings)
   }, [])
 
   useEffect(() => {

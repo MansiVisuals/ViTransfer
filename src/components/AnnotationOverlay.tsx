@@ -3,6 +3,7 @@
 import { useMemo, useState, useEffect, RefObject } from 'react'
 import { AnnotationData, Shape } from '@/types/annotations'
 import { timecodeToSeconds } from '@/lib/timecode'
+import { getVideoRect, renderShape, VideoRect } from './annotationShapes'
 
 interface PendingAnnotation {
   annotations: AnnotationData
@@ -25,64 +26,6 @@ interface AnnotationOverlayProps {
   pendingAnnotation?: PendingAnnotation | null
 }
 
-function renderShape(shape: Shape, renderWidth: number, renderHeight: number, key: string) {
-  const sw = shape.strokeWidth * renderWidth
-  const shapeOpacity = (shape as any).opacity ?? 1
-
-  if (shape.type === 'freehand') {
-    if (shape.points.length < 2) return null
-    const points = shape.points
-      .map((p) => `${p.x * renderWidth},${p.y * renderHeight}`)
-      .join(' ')
-    return (
-      <polyline
-        key={key}
-        points={points}
-        fill="none"
-        stroke={shape.color}
-        strokeWidth={sw}
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        opacity={shapeOpacity}
-      />
-    )
-  }
-
-  return null
-}
-
-function getVideoRect(
-  video: HTMLVideoElement,
-  container: HTMLDivElement
-): { offsetX: number; offsetY: number; width: number; height: number } | null {
-  const videoWidth = video.videoWidth
-  const videoHeight = video.videoHeight
-  if (!videoWidth || !videoHeight) return null
-
-  const containerWidth = container.clientWidth
-  const containerHeight = container.clientHeight
-  if (!containerWidth || !containerHeight) return null
-
-  const containerAspect = containerWidth / containerHeight
-  const videoAspect = videoWidth / videoHeight
-
-  let rw: number, rh: number, ox: number, oy: number
-
-  if (videoAspect > containerAspect) {
-    rw = containerWidth
-    rh = rw / videoAspect
-    ox = 0
-    oy = (containerHeight - rh) / 2
-  } else {
-    rh = containerHeight
-    rw = rh * videoAspect
-    oy = 0
-    ox = (containerWidth - rw) / 2
-  }
-
-  return { offsetX: ox, offsetY: oy, width: rw, height: rh }
-}
-
 export default function AnnotationOverlay({
   comments,
   currentTime,
@@ -92,7 +35,7 @@ export default function AnnotationOverlay({
   hidden = false,
   pendingAnnotation = null,
 }: AnnotationOverlayProps) {
-  const [rect, setRect] = useState<{ offsetX: number; offsetY: number; width: number; height: number } | null>(null)
+  const [rect, setRect] = useState<VideoRect | null>(null)
 
   useEffect(() => {
     const recalc = () => {

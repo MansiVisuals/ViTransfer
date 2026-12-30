@@ -4,6 +4,7 @@ import { useTranslations } from 'next-intl'
 import { QueuedUpload } from '@/hooks/useAssetUploadQueue'
 import { Button } from './ui/button'
 import { formatFileSize } from '@/lib/utils'
+import { formatAssetCategory } from '@/lib/asset-validation'
 import {
   FileImage,
   FileVideo,
@@ -77,11 +78,6 @@ export function VideoAssetUploadItem({
     return <File className="h-5 w-5 text-muted-foreground flex-shrink-0" />
   }
 
-  const getCategoryLabel = (category: string) => {
-    if (!category) return t('other')
-    return category.charAt(0).toUpperCase() + category.slice(1)
-  }
-
   const getStatusIcon = () => {
     switch (upload.status) {
       case 'queued':
@@ -132,7 +128,7 @@ export function VideoAssetUploadItem({
             <div className="flex gap-3 text-xs text-muted-foreground">
               <span>{formatFileSize(upload.file.size)}</span>
               <span>•</span>
-              <span>{getCategoryLabel(upload.category)}</span>
+              <span>{formatAssetCategory(upload.category, t('other'))}</span>
             </div>
           </div>
 

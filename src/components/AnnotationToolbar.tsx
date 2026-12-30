@@ -3,7 +3,7 @@
 import { useState } from 'react'
 import { useTranslations } from 'next-intl'
 import { Pencil, Undo2, Check, X, Minus, Plus, ChevronUp, ChevronDown } from 'lucide-react'
-import { AnnotationColor, ANNOTATION_COLORS, MIN_STROKE_WIDTH, MAX_STROKE_WIDTH } from '@/types/annotations'
+import { AnnotationColor, ANNOTATION_COLORS } from '@/types/annotations'
 
 interface AnnotationToolbarProps {
   activeColor: AnnotationColor

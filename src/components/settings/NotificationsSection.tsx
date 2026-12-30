@@ -92,7 +92,7 @@ export function NotificationsSection({ show, setShow, collapsible, ...emailProps
               <div className="text-xs text-muted-foreground">
                 {t('notifications.pushDescription')}
               </div>
-              <ExternalNotificationsContent active={show && activeTab === 'external'} showIntro={false} />
+              <ExternalNotificationsContent active={show && activeTab === 'external'} />
             </div>
           )}
           {activeTab === 'browser' && (

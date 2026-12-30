@@ -2,7 +2,7 @@
 
 import { useState, useRef, useEffect, useMemo, useCallback } from 'react'
 import { useTranslations } from 'next-intl'
-import { Video, ProjectStatus, Comment } from '@prisma/client'
+import { Video, Comment } from '@prisma/client'
 import { Button } from './ui/button'
 import { CheckCircle2, GitCompareArrows, Play, Pause, SkipBack, SkipForward } from 'lucide-react'
 import CustomVideoControls from './CustomVideoControls'
@@ -23,9 +23,8 @@ type CommentWithReplies = Comment & {
 interface VideoPlayerProps {
   videos: Video[]
   projectId: string
-  projectStatus: ProjectStatus
   defaultQuality?: '720p' | '1080p' | '2160p' // Default quality from settings
-  onApprove?: () => void // Optional approval callback
+  allowApprove?: boolean // Show the approve action (still subject to isAdmin / clientCanApprove)
   authenticatedEmail?: string | null // Email of OTP-authenticated user
   authenticatedName?: string | null // Name of OTP-authenticated user
   projectTitle?: string
@@ -45,13 +44,6 @@ interface VideoPlayerProps {
   comments?: CommentWithReplies[] // Comments for timeline markers
   timestampDisplayMode?: 'TIMECODE' | 'AUTO' // Timestamp display format (default: TIMECODE)
   onCommentFocus?: (commentId: string) => void // Callback when a timeline marker is clicked
-  onVideoStateChange?: (state: {
-    selectedVideo: any
-    selectedVideoIndex: number
-    isVideoApproved: boolean
-    displayVideos: any[]
-    displayLabel: string
-  }) => void // Callback to expose video state for mobile layout
   usePreviewForApprovedPlayback?: boolean // Use preview for approved playback instead of original
   fillContainer?: boolean // Fill parent container height (for full-viewport layouts)
 }
@@ -59,9 +51,8 @@ interface VideoPlayerProps {
 export default function VideoPlayer({
   videos,
   projectId,
-  projectStatus: _projectStatus,
   defaultQuality = '720p',
-  onApprove,
+  allowApprove = false,
   projectTitle,
   projectDescription,
   clientName,
@@ -79,7 +70,6 @@ export default function VideoPlayer({
   comments = [], // Default to empty array
   timestampDisplayMode = 'TIMECODE', // Default to TIMECODE format
   onCommentFocus, // Callback when timeline marker is clicked
-  onVideoStateChange, // Callback to expose video state for mobile layout
   usePreviewForApprovedPlayback = false, // Default to false (use original)
   fillContainer = false, // Default to false (standard aspect ratio)
   authenticatedEmail = null,
@@ -111,7 +101,6 @@ export default function VideoPlayer({
   const selectedVideoIdRef = useRef<string | null>(null)
 
   // If ANY video is approved, only show approved videos (for both admin and client)
-  // Memoize to prevent infinite loops with onVideoStateChange callback
   const displayVideos = useMemo(() => {
     const hasAnyApprovedVideo = videos.some((v: any) => v.approved === true)
     return hasAnyApprovedVideo
@@ -124,6 +113,13 @@ export default function VideoPlayer({
 
   // Comparison mode state
   const [showComparison, setShowComparison] = useState(false)
+  const comparisonOpen = showComparison && displayVideos.length >= 2
+
+  // Drawings belong to one version; the comments list spans every version of the video
+  const overlayComments = useMemo(
+    () => comments.filter(comment => comment.videoId === selectedVideo?.id),
+    [comments, selectedVideo?.id]
+  )
 
   // Drawing mode state
   const [isDrawingMode, setIsDrawingMode] = useState(false)
@@ -136,17 +132,19 @@ export default function VideoPlayer({
   } | null>(null)
 
   const annotationDrawing = useAnnotationDrawing()
+  const { reset: resetAnnotationDrawing, getAnnotationData } = annotationDrawing
 
   useEffect(() => {
     const handleEnterDrawing = (e: CustomEvent) => {
       const fps = selectedVideo?.fps || 24
-      const timecodeStart = secondsToTimecode(currentTimeRef.current, fps)
+      const time = videoRef.current ? videoRef.current.currentTime : currentTimeRef.current
+      const timecodeStart = secondsToTimecode(time, fps)
       setDrawingTimecodeStart(timecodeStart)
       setDrawingTimecodeEnd(e.detail?.timecodeEnd || null)
       setIsDrawingMode(true)
       setPendingAnnotation(null)
 
-      annotationDrawing.reset()
+      resetAnnotationDrawing()
 
       if (videoRef.current && !videoRef.current.paused) {
         videoRef.current.pause()
@@ -157,10 +155,10 @@ export default function VideoPlayer({
     return () => {
       window.removeEventListener('enterDrawingMode' as any, handleEnterDrawing as EventListener)
     }
-  }, [selectedVideo?.fps, annotationDrawing])
+  }, [selectedVideo?.fps, resetAnnotationDrawing])
 
   const handleDrawingDone = useCallback(() => {
-    const data = annotationDrawing.getAnnotationData()
+    const data = getAnnotationData()
     setIsDrawingMode(false)
 
     if (data) {
@@ -182,7 +180,7 @@ export default function VideoPlayer({
         })
       )
     }
-  }, [annotationDrawing, drawingTimecodeStart, drawingTimecodeEnd, selectedVideo?.id])
+  }, [getAnnotationData, drawingTimecodeStart, drawingTimecodeEnd, selectedVideo?.id])
 
   const handleDrawingCancel = useCallback(() => {
     setIsDrawingMode(false)
@@ -292,6 +290,7 @@ export default function VideoPlayer({
         if (video && initialSeekTime !== null) {
           const duration = video.duration
           const seekTime = Math.min(initialSeekTime, duration)
+          if (!Number.isFinite(seekTime)) return
 
           video.currentTime = seekTime
           currentTimeRef.current = seekTime
@@ -317,7 +316,8 @@ export default function VideoPlayer({
   useEffect(() => {
     const handleGetCurrentTime = (e: CustomEvent) => {
       if (e.detail.callback) {
-        e.detail.callback(currentTimeRef.current, selectedVideoIdRef.current)
+        const time = videoRef.current ? videoRef.current.currentTime : currentTimeRef.current
+        e.detail.callback(time, selectedVideoIdRef.current)
       }
     }
 
@@ -396,6 +396,9 @@ export default function VideoPlayer({
 
   // Keyboard shortcuts: Ctrl+Space (play/pause), Ctrl+,/. (speed), Ctrl+/ (reset speed), Ctrl+J/L (frame step)
   useEffect(() => {
+    // The comparison view handles the same shortcuts while it is open
+    if (comparisonOpen) return
+
     const handleKeyboard = (e: KeyboardEvent) => {
       if (!videoRef.current) return
 
@@ -484,14 +487,14 @@ export default function VideoPlayer({
     return () => {
       window.removeEventListener('keydown', handleKeyboard, { capture: true })
     }
-  }, [selectedVideo])
+  }, [selectedVideo, comparisonOpen])
 
   const handleTimeUpdate = () => {
     if (videoRef.current) {
+      // The ref stays exact for comment timecodes; only the re-rendering state update is throttled
+      currentTimeRef.current = videoRef.current.currentTime
       const now = Date.now()
-      // Throttle to update max every 200ms instead of 60 times per second
       if (now - lastTimeUpdateRef.current > 200) {
-        currentTimeRef.current = videoRef.current.currentTime
         setCurrentTimeState(videoRef.current.currentTime)
         lastTimeUpdateRef.current = now
       }
@@ -633,30 +636,31 @@ export default function VideoPlayer({
     }
   }, [isPlaying, resetControlsTimeout])
 
+  const handleVideoPlay = () => {
+    setIsPlaying(true)
+    resetControlsTimeout()
+  }
+
+  const handleVideoPause = () => {
+    setIsPlaying(false)
+    if (videoRef.current) {
+      currentTimeRef.current = videoRef.current.currentTime
+      setCurrentTimeState(videoRef.current.currentTime)
+    }
+  }
+
+  const handleVideoVolumeChange = () => {
+    if (videoRef.current) {
+      setVolume(videoRef.current.volume)
+      setIsMuted(videoRef.current.muted)
+    }
+  }
+
+  // A replaced element or source starts paused at zero and fires no pause event here
   useEffect(() => {
-    const video = videoRef.current
-    if (!video) return
-
-    const handlePlay = () => {
-      setIsPlaying(true)
-      resetControlsTimeout()
-    }
-    const handlePause = () => setIsPlaying(false)
-    const handleVolumeChangeEvent = () => {
-      setVolume(video.volume)
-      setIsMuted(video.muted)
-    }
-
-    video.addEventListener('play', handlePlay)
-    video.addEventListener('pause', handlePause)
-    video.addEventListener('volumechange', handleVolumeChangeEvent)
-
-    return () => {
-      video.removeEventListener('play', handlePlay)
-      video.removeEventListener('pause', handlePause)
-      video.removeEventListener('volumechange', handleVolumeChangeEvent)
-    }
-  }, [resetControlsTimeout])
+    setIsPlaying(false)
+    setCurrentTimeState(0)
+  }, [videoUrl, selectedVideo?.id])
 
   useEffect(() => {
     const handleFullscreenChange = () => {
@@ -669,30 +673,35 @@ export default function VideoPlayer({
       setIsFullscreen(isCurrentlyFullscreen)
     }
 
-    const video = videoRef.current
-    if (video) {
-      const handleWebkitBegin = () => setIsFullscreen(true)
-      const handleWebkitEnd = () => setIsFullscreen(false)
-      
-      video.addEventListener('webkitbeginfullscreen', handleWebkitBegin)
-      video.addEventListener('webkitendfullscreen', handleWebkitEnd)
-      
-      // Standard fullscreen events
-      document.addEventListener('fullscreenchange', handleFullscreenChange)
-      document.addEventListener('webkitfullscreenchange', handleFullscreenChange)
-      document.addEventListener('mozfullscreenchange', handleFullscreenChange)
-      document.addEventListener('MSFullscreenChange', handleFullscreenChange)
-      
-      return () => {
-        video.removeEventListener('webkitbeginfullscreen', handleWebkitBegin)
-        video.removeEventListener('webkitendfullscreen', handleWebkitEnd)
-        document.removeEventListener('fullscreenchange', handleFullscreenChange)
-        document.removeEventListener('webkitfullscreenchange', handleFullscreenChange)
-        document.removeEventListener('mozfullscreenchange', handleFullscreenChange)
-        document.removeEventListener('MSFullscreenChange', handleFullscreenChange)
-      }
+    document.addEventListener('fullscreenchange', handleFullscreenChange)
+    document.addEventListener('webkitfullscreenchange', handleFullscreenChange)
+    document.addEventListener('mozfullscreenchange', handleFullscreenChange)
+    document.addEventListener('MSFullscreenChange', handleFullscreenChange)
+
+    return () => {
+      document.removeEventListener('fullscreenchange', handleFullscreenChange)
+      document.removeEventListener('webkitfullscreenchange', handleFullscreenChange)
+      document.removeEventListener('mozfullscreenchange', handleFullscreenChange)
+      document.removeEventListener('MSFullscreenChange', handleFullscreenChange)
     }
   }, [])
+
+  // iOS reports native fullscreen on the video element, which is replaced per version
+  useEffect(() => {
+    const video = videoRef.current
+    if (!video) return
+
+    const handleWebkitBegin = () => setIsFullscreen(true)
+    const handleWebkitEnd = () => setIsFullscreen(false)
+
+    video.addEventListener('webkitbeginfullscreen', handleWebkitBegin)
+    video.addEventListener('webkitendfullscreen', handleWebkitEnd)
+
+    return () => {
+      video.removeEventListener('webkitbeginfullscreen', handleWebkitBegin)
+      video.removeEventListener('webkitendfullscreen', handleWebkitEnd)
+    }
+  }, [videoUrl, selectedVideo?.id])
 
   useEffect(() => {
     const container = containerRef.current
@@ -732,40 +741,6 @@ export default function VideoPlayer({
   }, [isPlaying])
 
 
-
-  // Expose video state to parent for mobile layout
-  useEffect(() => {
-    if (onVideoStateChange && selectedVideo) {
-      onVideoStateChange({
-        selectedVideo,
-        selectedVideoIndex,
-        isVideoApproved,
-        displayVideos,
-        displayLabel: isVideoApproved ? t('approvedVersion') : selectedVideo.versionLabel,
-      })
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedVideo?.id, selectedVideoIndex, isVideoApproved])
-
-  if (!selectedVideo || displayVideos.length === 0) {
-    return (
-      <div className="p-8 text-center text-muted-foreground">
-        No videos available
-      </div>
-    )
-  }
-
-  const displayLabel = isVideoApproved ? t('approvedVersion') : selectedVideo.versionLabel
-
-  const handleApprove = async () => {
-    if (activeVideoName) {
-      sessionStorage.setItem('approvedVideoName', activeVideoName)
-    }
-    if (onApprove) {
-      await onApprove()
-    }
-  }
-
   return (
     <div className={`flex flex-col ${fillContainer ? 'h-full' : 'space-y-4 max-h-full'}`}>
       {/* Version Selector - Show ABOVE video on mobile, BELOW on desktop */}
@@ -803,7 +778,7 @@ export default function VideoPlayer({
               className="whitespace-nowrap ml-auto"
             >
               <GitCompareArrows className="w-3.5 h-3.5 mr-1.5" />
-              Compare
+              {t('compare')}
             </Button>
           )}
         </div>
@@ -837,6 +812,9 @@ export default function VideoPlayer({
                 className={`w-full h-full object-contain ${isDrawingMode ? 'pointer-events-none' : 'cursor-pointer'}`}
                 onTimeUpdate={handleTimeUpdate}
                 onLoadedMetadata={handleLoadedMetadata}
+                onPlay={handleVideoPlay}
+                onPause={handleVideoPause}
+                onVolumeChange={handleVideoVolumeChange}
                 onContextMenu={!isAdmin ? (e) => e.preventDefault() : undefined}
                 onClick={isDrawingMode ? undefined : handlePlayPause}
                 crossOrigin="anonymous"
@@ -850,7 +828,8 @@ export default function VideoPlayer({
 
                 {/* Annotation Overlay (read-only, renders saved drawing annotations during playback) */}
                 <AnnotationOverlay
-                  comments={comments as any[]}
+                  key={selectedVideo.id}
+                  comments={overlayComments as any[]}
                   currentTime={currentTimeState}
                   videoFps={selectedVideo?.fps || 24}
                   containerRef={videoWrapperRef}
@@ -932,7 +911,6 @@ export default function VideoPlayer({
                   }`}
                 >
                   <CustomVideoControls
-                    videoRef={videoRef as React.RefObject<HTMLVideoElement>}
                     videoDuration={videoDuration}
                     currentTime={currentTimeState}
                     isPlaying={isPlaying}
@@ -950,7 +928,6 @@ export default function VideoPlayer({
                     comments={comments}
                     videoFps={selectedVideo?.fps || 24}
                     videoId={selectedVideo?.id}
-                    isAdmin={isAdmin}
                     timestampDisplayMode={timestampDisplayMode}
                     onMarkerClick={onCommentFocus}
                   />
@@ -966,13 +943,13 @@ export default function VideoPlayer({
           </>
         ) : (
           <div className="w-full h-full flex items-center justify-center text-card-foreground">
-            Loading video...
+            {t('loadingVideo')}
           </div>
         )}
       </div>
 
       {/* Video Comparison Modal */}
-      {showComparison && displayVideos.length >= 2 && (
+      {comparisonOpen && (
         <VideoComparison
           videoVersions={displayVideos}
           defaultQuality={defaultQuality}
@@ -984,7 +961,6 @@ export default function VideoPlayer({
       {/* Video & Project Information */}
       <ProjectInfo
         selectedVideo={selectedVideo}
-        displayLabel={displayLabel}
         isVideoApproved={isVideoApproved}
         projectId={projectId}
         projectTitle={projectTitle}
@@ -993,7 +969,7 @@ export default function VideoPlayer({
         isPasswordProtected={isPasswordProtected}
         watermarkEnabled={watermarkEnabled}
         defaultQuality={defaultQuality}
-        onApprove={onApprove ? handleApprove : undefined}
+        allowApprove={allowApprove}
         isAdmin={isAdmin}
         clientCanApprove={clientCanApprove}
         isGuest={isGuest}

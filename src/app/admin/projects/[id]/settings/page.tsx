@@ -1,7 +1,7 @@
 'use client'
 
 import { useState, useEffect } from 'react'
-import { useParams, useRouter } from 'next/navigation'
+import { useParams } from 'next/navigation'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -18,6 +18,7 @@ import { CompanyNameInput } from '@/components/CompanyNameInput'
 import { apiFetch } from '@/lib/api-client'
 import { sanitizeSlug, generateRandomSlug, generateSecurePassword } from '@/lib/password-utils'
 import { apiPatch, apiPost } from '@/lib/api-client'
+import { copyToClipboard } from '@/lib/clipboard'
 import { logError } from '@/lib/logging'
 import Link from 'next/link'
 import { ArrowLeft, Save, RefreshCw, Copy, Check, Calendar, FileText, Users, Share2, Video, Shield } from 'lucide-react'
@@ -37,7 +38,6 @@ interface Project {
   hideFeedback: boolean
   timestampDisplay: string
   sharePassword: string | null
-  sharePasswordDecrypted: string | null
   authMode: string
   guestMode: boolean
   guestLatestOnly: boolean
@@ -67,7 +67,6 @@ interface Project {
 
 export default function ProjectSettingsPage() {
   const params = useParams()
-  const router = useRouter()
   const t = useTranslations('projects')
   const tc = useTranslations('common')
   const projectId = params?.id as string
@@ -153,8 +152,7 @@ export default function ProjectSettingsPage() {
   const sanitizedSlug = sanitizeSlug(slug)
 
   const copyPassword = async () => {
-    if (sharePassword) {
-      await navigator.clipboard.writeText(sharePassword)
+    if (sharePassword && (await copyToClipboard(sharePassword))) {
       setCopiedPassword(true)
       setTimeout(() => setCopiedPassword(false), 2000)
     }
@@ -225,8 +223,8 @@ export default function ProjectSettingsPage() {
         }
 
         if (data.dueDate) {
-          const d = new Date(data.dueDate)
-          setDueDate(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`)
+          // Stored as noon UTC of the chosen day, so the UTC date part is that day
+          setDueDate(String(data.dueDate).slice(0, 10))
         }
         setDueReminder(data.dueReminder || 'NONE')
 
@@ -364,12 +362,14 @@ export default function ProjectSettingsPage() {
         setCustomSlugValue(sanitizedSlug)
       }
 
-      if (shouldReprocess) {
-        await reprocessVideos()
-      }
+      const reprocessFailed = shouldReprocess && !(await reprocessVideos())
 
-      setSuccess(true)
-      setTimeout(() => setSuccess(false), 3000)
+      if (reprocessFailed) {
+        setError(t('failedToReprocessVideos'))
+      } else {
+        setSuccess(true)
+        setTimeout(() => setSuccess(false), 3000)
+      }
 
       const refreshResponse = await apiFetch(`/api/projects/${projectId}`)
       if (refreshResponse.ok) {
@@ -383,37 +383,42 @@ export default function ProjectSettingsPage() {
         setWatermarkFontSize(refreshedData.watermarkFontSize || 'medium')
         setApplyPreviewLut(refreshedData.applyPreviewLut ?? true)
 
-        setOriginalSettings({
-          title: refreshedData.title,
-          previewResolution: refreshedData.previewResolution,
-          skipTranscoding: refreshedData.skipTranscoding ?? false,
-          watermarkEnabled: refreshedData.watermarkEnabled ?? true,
-          watermarkText: refreshedData.watermarkText,
-          watermarkPositions: refreshedData.watermarkPositions || 'center',
-          watermarkOpacity: refreshedData.watermarkOpacity ?? 30,
-          watermarkFontSize: refreshedData.watermarkFontSize || 'medium',
-          applyPreviewLut: refreshedData.applyPreviewLut ?? true,
-        })
+        // A failed reprocess keeps the old baseline, so the next save offers it again
+        if (!reprocessFailed) {
+          setOriginalSettings({
+            title: refreshedData.title,
+            previewResolution: refreshedData.previewResolution,
+            skipTranscoding: refreshedData.skipTranscoding ?? false,
+            watermarkEnabled: refreshedData.watermarkEnabled ?? true,
+            watermarkText: refreshedData.watermarkText,
+            watermarkPositions: refreshedData.watermarkPositions || 'center',
+            watermarkOpacity: refreshedData.watermarkOpacity ?? 30,
+            watermarkFontSize: refreshedData.watermarkFontSize || 'medium',
+            applyPreviewLut: refreshedData.applyPreviewLut ?? true,
+          })
+        }
       }
-
-      router.refresh()
 
       setShowReprocessModal(false)
       setPendingUpdates(null)
     } catch (err) {
+      setShowReprocessModal(false)
+      setPendingUpdates(null)
       setError(err instanceof Error ? err.message : t('failedToSave'))
     } finally {
       setSaving(false)
     }
   }
 
-  async function reprocessVideos() {
+  // Resolves to false instead of throwing: the settings are already saved at this point
+  async function reprocessVideos(): Promise<boolean> {
     setReprocessing(true)
     try {
       await apiPost(`/api/projects/${projectId}/reprocess`, {})
+      return true
     } catch (err) {
       logError('Error reprocessing videos:', err)
-      // Don't throw - we still want to save settings
+      return false
     } finally {
       setReprocessing(false)
     }

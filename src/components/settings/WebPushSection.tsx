@@ -44,6 +44,8 @@ export function WebPushSection({ active }: { active: boolean }) {
   const [permissionState, setPermissionState] = useState<NotificationPermission | null>(null)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editName, setEditName] = useState('')
+  // Devices with an event update in flight; each update sends the full event list
+  const [updatingIds, setUpdatingIds] = useState<Set<string>>(new Set())
 
   const isPushSupported =
     typeof window !== 'undefined' &&
@@ -234,13 +236,14 @@ export function WebPushSection({ active }: { active: boolean }) {
   // Update subscription events
   const handleToggleEvent = async (subscriptionId: string, eventType: string, enabled: boolean) => {
     const subscription = subscriptions.find((s) => s.id === subscriptionId)
-    if (!subscription) return
+    if (!subscription || updatingIds.has(subscriptionId)) return
 
     const currentEvents = subscription.subscribedEvents
     const newEvents = enabled
       ? [...currentEvents, eventType]
       : currentEvents.filter((e) => e !== eventType)
 
+    setUpdatingIds((prev) => new Set(prev).add(subscriptionId))
     try {
       await apiPatch('/api/push/subscribe', {
         subscriptionId,
@@ -249,6 +252,12 @@ export function WebPushSection({ active }: { active: boolean }) {
       await loadSubscriptions()
     } catch (err) {
       setError(err instanceof Error ? err.message : t('failedToUpdateSub'))
+    } finally {
+      setUpdatingIds((prev) => {
+        const next = new Set(prev)
+        next.delete(subscriptionId)
+        return next
+      })
     }
   }
 
@@ -432,6 +441,7 @@ export function WebPushSection({ active }: { active: boolean }) {
                         </div>
                         <Switch
                           checked={sub.subscribedEvents.includes(eventType)}
+                          disabled={updatingIds.has(sub.id)}
                           onCheckedChange={(checked) =>
                             handleToggleEvent(sub.id, eventType, checked)
                           }

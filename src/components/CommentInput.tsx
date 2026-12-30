@@ -8,6 +8,7 @@ import { Input } from './ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select'
 import { Clock, Send, X, Keyboard, Paperclip, Pencil, ArrowRight } from 'lucide-react'
 import { formatCommentTimestamp, secondsToTimecode } from '@/lib/timecode'
+import { commentHtmlToText } from '@/lib/comment-preview'
 import { InitialsAvatar } from '@/components/InitialsAvatar'
 import CommentAttachmentButton from './CommentAttachmentButton'
 
@@ -15,7 +16,6 @@ interface CommentInputProps {
   newComment: string
   onCommentChange: (value: string) => void
   onSubmit: () => void
-  loading: boolean
 
   // Timestamp
   selectedTimestamp: number | null
@@ -74,7 +74,6 @@ export default function CommentInput({
   newComment,
   onCommentChange,
   onSubmit,
-  loading,
   selectedTimestamp,
   onClearTimestamp,
   selectedVideoFps,
@@ -139,7 +138,7 @@ export default function CommentInput({
   // Check if name selection is required but not provided
   const isNameRequired = showAuthorInput && namedRecipients.length > 0 && nameSource === 'none'
   const hasAttachments = pendingAttachments.length > 0
-  const canSubmit = !loading && (newComment.trim() || hasAttachments || pendingAnnotation) && !isNameRequired
+  const canSubmit = (newComment.trim() || hasAttachments || pendingAnnotation) && !isNameRequired
   const timestampLabel =
     selectedTimestamp !== null && selectedTimestamp !== undefined
       ? formatCommentTimestamp({
@@ -168,7 +167,6 @@ export default function CommentInput({
 
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
-      // Prevent multiple submissions while loading
       if (canSubmit) {
         onSubmit()
       }
@@ -199,7 +197,7 @@ export default function CommentInput({
                 {t('replyingTo')} {replyingToComment.authorName || t('anonymous')}
               </p>
               <p className="text-xs text-muted-foreground line-clamp-2 leading-snug">
-                {replyingToComment.content}
+                {commentHtmlToText(replyingToComment.content)}
               </p>
             </div>
           </div>
@@ -390,7 +388,6 @@ export default function CommentInput({
                     size="icon"
                     className="h-8 w-8 flex-shrink-0"
                     title={t('drawOnVideo')}
-                    disabled={loading}
                   >
                     <Pencil className="w-4 h-4" />
                   </Button>
@@ -401,7 +398,6 @@ export default function CommentInput({
                     shareToken={shareToken}
                     onAttachmentAdded={onAttachmentAdded}
                     onUploadError={onAttachmentErrorChange}
-                    disabled={loading}
                     maxFiles={maxCommentAttachments}
                   />
                 )}

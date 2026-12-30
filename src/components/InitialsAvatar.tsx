@@ -4,7 +4,7 @@ import { cn, getUserColor } from '@/lib/utils'
 
 type AvatarSize = 'sm' | 'md' | 'lg'
 
-const COLOR_MAP: Record<string, { bg: string; ring: string; text: string }> = {
+export const COLOR_MAP: Record<string, { bg: string; ring: string; text: string }> = {
   'border-gray-500': {
     bg: 'bg-gray-500/20 dark:bg-gray-500/30',
     ring: 'ring-gray-500/30',
@@ -218,7 +218,7 @@ const COLOR_MAP: Record<string, { bg: string; ring: string; text: string }> = {
   },
 }
 
-function initialsFromName(name: string | null | undefined): string {
+export function initialsFromName(name: string | null | undefined): string {
   const value = (name || '').trim()
   if (!value) return '?'
 

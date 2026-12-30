@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { useTranslations } from 'next-intl'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -9,7 +9,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, Di
 import { Building2, Plus, Search, Users, Trash2, Edit, FolderKanban, User, Mail, ChevronRight, RefreshCw, AlertCircle, Check, Globe } from 'lucide-react'
 import { apiFetch, apiPost, apiPatch, apiDelete } from '@/lib/api-client'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { SUPPORTED_LOCALES, LOCALE_NAMES } from '@/i18n/locale'
+import { SUPPORTED_LOCALES, LOCALE_NAMES } from '@/i18n/locales'
 import { logError } from '@/lib/logging'
 
 interface ClientContact {
@@ -58,9 +58,14 @@ export default function ClientsPage() {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [backfillStats, setBackfillStats] = useState<string | null>(null)
+  const [backfillError, setBackfillError] = useState('')
   const [backfilling, setBackfilling] = useState(false)
 
+  // Only the latest request may fill the list, so a slow search cannot overwrite a newer one
+  const loadRequestRef = useRef(0)
+
   const loadCompanies = useCallback(async () => {
+    const requestId = ++loadRequestRef.current
     try {
       const url = searchQuery 
         ? `/api/clients?search=${encodeURIComponent(searchQuery)}`
@@ -68,7 +73,9 @@ export default function ClientsPage() {
       const response = await apiFetch(url)
       if (response.ok) {
         const data = await response.json()
-        setCompanies(data.companies || [])
+        if (requestId === loadRequestRef.current) {
+          setCompanies(data.companies || [])
+        }
       }
     } catch (err) {
       logError('Failed to load companies:', err)
@@ -77,17 +84,20 @@ export default function ClientsPage() {
     }
   }, [searchQuery])
 
+  // Initial load runs at once; typing in the search box is debounced
   useEffect(() => {
-    loadCompanies()
-  }, [loadCompanies])
-
-  // Debounced search
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      loadCompanies()
-    }, 300)
+    const timer = setTimeout(loadCompanies, searchQuery ? 300 : 0)
     return () => clearTimeout(timer)
   }, [searchQuery, loadCompanies])
+
+  // Keeps the open contacts dialog and the list row showing the same contacts
+  const refreshSelectedCompany = useCallback(async (companyId: string) => {
+    const response = await apiFetch(`/api/clients/${companyId}`)
+    if (!response.ok) return
+    const data = await response.json()
+    setSelectedCompany(data.company)
+    setCompanies(prev => prev.map(c => c.id === data.company.id ? data.company : c))
+  }, [])
 
   async function handleAddCompany() {
     if (!newCompanyName.trim()) {
@@ -156,15 +166,7 @@ export default function ClientsPage() {
         language: newContactLanguage && newContactLanguage !== 'default' ? newContactLanguage : null
       })
 
-      // Reload companies to get updated contacts
-      await loadCompanies()
-
-      // Reload selected company contacts
-      const response = await apiFetch(`/api/clients/${selectedCompany.id}`)
-      if (response.ok) {
-        const data = await response.json()
-        setSelectedCompany(data.company)
-      }
+      await refreshSelectedCompany(selectedCompany.id)
 
       setNewContactName('')
       setNewContactEmail('')
@@ -193,12 +195,7 @@ export default function ClientsPage() {
         language: newContactLanguage && newContactLanguage !== 'default' ? newContactLanguage : null
       })
 
-      // Reload selected company contacts
-      const response = await apiFetch(`/api/clients/${selectedCompany.id}`)
-      if (response.ok) {
-        const data = await response.json()
-        setSelectedCompany(data.company)
-      }
+      await refreshSelectedCompany(selectedCompany.id)
 
       setNewContactName('')
       setNewContactEmail('')
@@ -228,12 +225,7 @@ export default function ClientsPage() {
         }
       } else if (selectedCompany) {
         await apiDelete(`/api/clients/${selectedCompany.id}/contacts/${deleteTarget.id}`)
-        // Reload selected company contacts
-        const response = await apiFetch(`/api/clients/${selectedCompany.id}`)
-        if (response.ok) {
-          const data = await response.json()
-          setSelectedCompany(data.company)
-        }
+        await refreshSelectedCompany(selectedCompany.id)
       }
       
       setDeleteTarget(null)
@@ -248,13 +240,14 @@ export default function ClientsPage() {
   async function handleBackfill() {
     setBackfilling(true)
     setBackfillStats(null)
+    setBackfillError('')
     
     try {
       const response = await apiPost('/api/clients/backfill', {})
       setBackfillStats(response.message)
       await loadCompanies()
     } catch (err) {
-      setError(err instanceof Error ? err.message : t('failedToBackfill'))
+      setBackfillError(err instanceof Error ? err.message : t('failedToBackfill'))
     } finally {
       setBackfilling(false)
     }
@@ -355,6 +348,13 @@ export default function ClientsPage() {
           <div className="mb-4 p-3 bg-success-visible border border-success-visible rounded-md flex items-center gap-2">
             <Check className="w-4 h-4 text-success" />
             <span className="text-sm text-success">{backfillStats}</span>
+          </div>
+        )}
+
+        {backfillError && (
+          <div className="mb-4 p-3 bg-destructive/10 border border-destructive/20 rounded-md flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-destructive" />
+            <span className="text-sm text-destructive">{backfillError}</span>
           </div>
         )}
         

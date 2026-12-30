@@ -9,7 +9,7 @@ function generateFileFingerprint(file: File, endpoint?: string): string {
 
 const UPLOAD_META_PREFIX = 'vitransfer-upload:'
 
-export interface StoredUploadMetadata {
+interface StoredUploadMetadata {
   videoId: string
   projectId?: string
   assetId?: string
@@ -25,20 +25,21 @@ function getUploadMetadataKey(file: File, endpoint?: string): string {
 }
 
 /**
- * Get TUS fingerprint key for a file
+ * Every stored TUS session key for a file
  * TUS stores with keys like: "tus::{fingerprint}::..."
  */
-function getTUSFingerprintKey(file: File, endpoint?: string): string | null {
+function getTUSFingerprintKeys(file: File, endpoint?: string): string[] {
   const fingerprint = generateFileFingerprint(file, endpoint)
+  const keys: string[] = []
 
   for (let i = 0; i < localStorage.length; i++) {
     const key = localStorage.key(i)
     if (key && key.startsWith('tus::') && key.includes(fingerprint)) {
-      return key
+      keys.push(key)
     }
   }
 
-  return null
+  return keys
 }
 
 /**
@@ -46,8 +47,7 @@ function getTUSFingerprintKey(file: File, endpoint?: string): string | null {
  */
 export function clearTUSFingerprint(file: File): void {
   try {
-    const key = getTUSFingerprintKey(file)
-    if (key) {
+    for (const key of getTUSFingerprintKeys(file)) {
       localStorage.removeItem(key)
     }
   } catch (error) {
@@ -58,7 +58,7 @@ export function clearTUSFingerprint(file: File): void {
 /**
  * Store context (videoId/projectId) for a file
  */
-export function storeFileContext(file: File, context: string): void {
+function storeFileContext(file: File, context: string): void {
   try {
     const fingerprint = generateFileFingerprint(file)
     const key = `vitransfer-context:${fingerprint}`
@@ -71,7 +71,7 @@ export function storeFileContext(file: File, context: string): void {
 /**
  * Get stored context for a file
  */
-export function getFileContext(file: File): string | null {
+function getFileContext(file: File): string | null {
   try {
     const fingerprint = generateFileFingerprint(file)
     const key = `vitransfer-context:${fingerprint}`
@@ -166,4 +166,20 @@ export function clearUploadMetadata(file: File, endpoint?: string): void {
   } catch {
     // Silent failure
   }
+}
+
+const STALE_RESUME_MESSAGES = [
+  'Video record not found',
+  'Video is not in UPLOADING state',
+  'Video is no longer in UPLOADING state',
+  'Asset record not found',
+]
+
+/**
+ * Whether an upload error means the record a stored resume entry points at is gone
+ * or no longer accepts data. The entry has to be cleared before the next attempt.
+ */
+export function isStaleResumeError(status: number | null | undefined, message: string): boolean {
+  if (status === 404 || status === 410) return true
+  return STALE_RESUME_MESSAGES.some((text) => message.includes(text))
 }

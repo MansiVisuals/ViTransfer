@@ -32,8 +32,10 @@ export function CompanyNameInput({
   const [companies, setCompanies] = useState<ClientCompany[]>([])
   const [showDropdown, setShowDropdown] = useState(false)
   const [loading, setLoading] = useState(false)
+  const [creating, setCreating] = useState(false)
   
   const containerRef = useRef<HTMLDivElement>(null)
+  const searchRequestRef = useRef(0)
 
   // Close dropdown when clicking outside
   useEffect(() => {
@@ -49,6 +51,7 @@ export function CompanyNameInput({
 
   // Search companies
   const searchCompanies = useCallback(async (query: string) => {
+    const requestId = ++searchRequestRef.current
     if (query.length < 1) {
       setCompanies([])
       return
@@ -59,7 +62,10 @@ export function CompanyNameInput({
       const response = await apiFetch(`/api/clients/search?q=${encodeURIComponent(query)}&type=company`)
       if (response.ok) {
         const data = await response.json()
-        setCompanies(data.companies || [])
+        // Only the latest search fills the list
+        if (requestId === searchRequestRef.current) {
+          setCompanies(data.companies || [])
+        }
       }
     } catch (err) {
       logError('Failed to search companies:', err)
@@ -95,8 +101,9 @@ export function CompanyNameInput({
   }
 
   async function handleCreateCompany() {
-    if (!search.trim()) return
+    if (!search.trim() || creating) return
 
+    setCreating(true)
     try {
       const response = await apiPost('/api/clients', { name: search.trim() })
       if (response.company) {
@@ -105,6 +112,8 @@ export function CompanyNameInput({
       }
     } catch (err) {
       logError('Failed to create company:', err)
+    } finally {
+      setCreating(false)
     }
   }
 
@@ -165,6 +174,7 @@ export function CompanyNameInput({
                   type="button"
                   className="w-full px-3 py-2 text-left hover:bg-accent flex items-center gap-2 border-t border-border"
                   onClick={handleCreateCompany}
+                  disabled={creating}
                 >
                   <Plus className="w-4 h-4 text-primary" />
                   <span>{t('addCompany')} &quot;{search.trim()}&quot;</span>

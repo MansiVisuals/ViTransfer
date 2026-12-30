@@ -1,6 +1,6 @@
 'use client'
 
-import { useRef, KeyboardEvent, ClipboardEvent, ChangeEvent } from 'react'
+import { useEffect, useRef, useState, KeyboardEvent, ClipboardEvent, ChangeEvent } from 'react'
 
 interface OTPInputProps {
   value: string
@@ -9,8 +9,28 @@ interface OTPInputProps {
   autoFocus?: boolean
 }
 
+const OTP_LENGTH = 6
+
+function toSlots(value: string): string[] {
+  return Array.from({ length: OTP_LENGTH }, (_, index) => value[index] || '')
+}
+
 export function OTPInput({ value, onChange, disabled = false, autoFocus = false }: OTPInputProps) {
   const inputRefs = useRef<(HTMLInputElement | null)[]>([])
+  // Each box keeps its own slot, so clearing one never shifts the digits after it
+  const [slots, setSlots] = useState<string[]>(() => toSlots(value))
+
+  // Follow a value set from outside (reset, paste)
+  useEffect(() => {
+    setSlots((current) => (current.join('') === value ? current : toSlots(value)))
+  }, [value])
+
+  const updateSlot = (index: number, digit: string) => {
+    const next = [...slots]
+    next[index] = digit
+    setSlots(next)
+    onChange(next.join(''))
+  }
 
   const handleChange = (index: number, e: ChangeEvent<HTMLInputElement>) => {
     const val = e.target.value
@@ -20,13 +40,10 @@ export function OTPInput({ value, onChange, disabled = false, autoFocus = false 
       return
     }
 
-    // Update value
-    const newValue = value.split('')
-    newValue[index] = val
-    onChange(newValue.join(''))
+    updateSlot(index, val)
 
     // Auto-focus next input
-    if (val && index < 5) {
+    if (val && index < OTP_LENGTH - 1) {
       inputRefs.current[index + 1]?.focus()
     }
   }
@@ -34,14 +51,12 @@ export function OTPInput({ value, onChange, disabled = false, autoFocus = false 
   const handleKeyDown = (index: number, e: KeyboardEvent<HTMLInputElement>) => {
     // Handle backspace
     if (e.key === 'Backspace') {
-      if (!value[index] && index > 0) {
+      if (!slots[index] && index > 0) {
         // If current box is empty, go to previous box
         inputRefs.current[index - 1]?.focus()
       } else {
         // Clear current box
-        const newValue = value.split('')
-        newValue[index] = ''
-        onChange(newValue.join(''))
+        updateSlot(index, '')
       }
     }
 
@@ -49,7 +64,7 @@ export function OTPInput({ value, onChange, disabled = false, autoFocus = false 
     if (e.key === 'ArrowLeft' && index > 0) {
       inputRefs.current[index - 1]?.focus()
     }
-    if (e.key === 'ArrowRight' && index < 5) {
+    if (e.key === 'ArrowRight' && index < OTP_LENGTH - 1) {
       inputRefs.current[index + 1]?.focus()
     }
   }
@@ -60,9 +75,10 @@ export function OTPInput({ value, onChange, disabled = false, autoFocus = false 
 
     // Only process if it's 6 digits
     if (/^\d{6}$/.test(pastedData)) {
+      setSlots(toSlots(pastedData))
       onChange(pastedData)
       // Focus last input
-      inputRefs.current[5]?.focus()
+      inputRefs.current[OTP_LENGTH - 1]?.focus()
     }
   }
 
@@ -73,14 +89,14 @@ export function OTPInput({ value, onChange, disabled = false, autoFocus = false 
 
   return (
     <div className="flex gap-2 justify-center">
-      {[0, 1, 2, 3, 4, 5].map((index) => (
+      {slots.map((digit, index) => (
         <input
           key={index}
           ref={(el) => { inputRefs.current[index] = el }}
           type="text"
           inputMode="numeric"
           maxLength={1}
-          value={value[index] || ''}
+          value={digit}
           onChange={(e) => handleChange(index, e)}
           onKeyDown={(e) => handleKeyDown(index, e)}
           onPaste={handlePaste}

@@ -16,15 +16,10 @@ import {
 import * as tus from 'tus-js-client'
 import { createTusAfterResponseHandler, createTusShouldRetryHandler, getTusUploadErrorMessage, resetTusAuthRetry } from '@/lib/tus-error'
 import { getTusChunkSizeBytes, TUS_RETRY_DELAYS_MS } from '@/lib/transfer-tuning'
-import {
-  ensureFreshUploadOnContextChange,
-  clearFileContext,
-  clearUploadMetadata,
-  clearTUSFingerprint,
-} from '@/lib/tus-context'
 import { useS3MultipartUpload } from '@/hooks/useS3MultipartUpload'
 import { useStorageProvider } from '@/components/StorageConfigProvider'
 import { ALL_ALLOWED_EXTENSIONS, ACCEPTED_FILE_INPUT } from '@/lib/asset-validation'
+import { randomId } from '@/lib/random-id'
 
 const ALLOWED_EXTENSIONS = new Set(ALL_ALLOWED_EXTENSIONS)
 
@@ -39,7 +34,6 @@ interface FileItem {
   status: 'pending' | 'uploading' | 'completed' | 'error'
   progress: number
   error?: string
-  uploadId?: string
 }
 
 interface ReverseShareUploadPanelProps {
@@ -65,9 +59,7 @@ export default function ReverseShareUploadPanel({
   const [isDragging, setIsDragging] = useState(false)
   const [allDone, setAllDone] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const tusUploadsRef = useRef<Map<string, tus.Upload>>(new Map())
-  const s3AbortKeysRef = useRef<Map<string, string>>(new Map())
-  const { startUpload: startS3Upload, abortUpload: abortS3Upload } = useS3MultipartUpload()
+  const { startUpload: startS3Upload } = useS3MultipartUpload()
   const storageProvider = useStorageProvider()
 
   const atLimit = items.length >= MAX_FILES
@@ -85,7 +77,7 @@ export default function ReverseShareUploadPanel({
           const ext = getFileExtension(file.name)
           const error = !ext || !ALLOWED_EXTENSIONS.has(ext) ? `Unsupported file type (${ext || 'no extension'})` : null
           return {
-            id: crypto.randomUUID?.() ?? `file-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+            id: randomId(),
             file,
             status: error ? 'error' as const : 'pending' as const,
             progress: 0,
@@ -97,26 +89,13 @@ export default function ReverseShareUploadPanel({
   }, [MAX_FILES])
 
   const removeFile = useCallback((id: string) => {
-    if (storageProvider === 's3') {
-      const s3Key = s3AbortKeysRef.current.get(id)
-      if (s3Key) {
-        abortS3Upload(s3Key).catch(() => {})
-        s3AbortKeysRef.current.delete(id)
-      }
-    } else {
-      const tusUpload = tusUploadsRef.current.get(id)
-      if (tusUpload) {
-        tusUpload.abort(true)
-        tusUploadsRef.current.delete(id)
-      }
-    }
     setItems((prev) => prev.filter((i) => i.id !== id))
-  }, [abortS3Upload, storageProvider])
+  }, [])
 
   const retryFile = useCallback((id: string) => {
     setAllDone(false)
     setItems((prev) =>
-      prev.map((i) => (i.id === id ? { ...i, status: 'pending', error: undefined, progress: 0, uploadId: undefined } : i))
+      prev.map((i) => (i.id === id ? { ...i, status: 'pending', error: undefined, progress: 0 } : i))
     )
   }, [])
 
@@ -149,8 +128,6 @@ export default function ReverseShareUploadPanel({
     return new Promise<boolean>((resolve) => {
       if (storageProvider === 's3') {
         // ── S3 direct multipart upload ──────────────────────────────────────
-        const s3Key = `s3-rev-share-${item.id}`
-        s3AbortKeysRef.current.set(item.id, s3Key)
         startS3Upload(
           item.file,
           { projectUploadId: uploadId, bearerToken: shareToken },
@@ -160,16 +137,11 @@ export default function ReverseShareUploadPanel({
               setItems((prev) => prev.map((i) => (i.id === item.id ? { ...i, progress: pct } : i)))
             },
             onSuccess: () => {
-              setItems((prev) => prev.map((i) => (i.id === item.id ? { ...i, status: 'completed', progress: 100, uploadId } : i)))
-              s3AbortKeysRef.current.delete(item.id)
-              clearFileContext(item.file)
-              clearUploadMetadata(item.file)
+              setItems((prev) => prev.map((i) => (i.id === item.id ? { ...i, status: 'completed', progress: 100 } : i)))
               resolve(true)
             },
             onError: (err) => {
-              setItems((prev) => prev.map((i) => (i.id === item.id ? { ...i, status: 'error', error: err.message, uploadId } : i)))
-              s3AbortKeysRef.current.delete(item.id)
-              clearUploadMetadata(item.file)
+              setItems((prev) => prev.map((i) => (i.id === item.id ? { ...i, status: 'error', error: err.message } : i)))
               fetch(`/api/share/${shareSlug}/project-uploads?uploadId=${uploadId}`, {
                 method: 'DELETE',
                 headers: { 'Authorization': `Bearer ${shareToken}` },
@@ -177,12 +149,10 @@ export default function ReverseShareUploadPanel({
               resolve(false)
             },
           },
-          s3Key
+          `s3-rev-share-${item.id}`
         )
       } else {
-        // ── TUS resumable upload ─────────────────────────────────────────────
-        ensureFreshUploadOnContextChange(item.file, `reverse-share:${shareSlug}:${uploadId}`)
-
+        // ── TUS upload ───────────────────────────────────────────────────────
       const uploadRef = { current: null as tus.Upload | null }
 
       const tusUpload = new tus.Upload(item.file, {
@@ -194,8 +164,8 @@ export default function ReverseShareUploadPanel({
           projectUploadId: uploadId,
         },
         chunkSize: getTusChunkSizeBytes(item.file.size),
-        storeFingerprintForResuming: true,
-        removeFingerprintOnSuccess: true,
+        // Every attempt gets a new upload record, so a stored session can never belong to it
+        storeFingerprintForResuming: false,
         onAfterResponse: createTusAfterResponseHandler(uploadRef),
         onShouldRetry: createTusShouldRetryHandler(uploadRef),
 
@@ -205,22 +175,15 @@ export default function ReverseShareUploadPanel({
         },
 
         onSuccess: () => {
-          setItems((prev) => prev.map((i) => (i.id === item.id ? { ...i, status: 'completed', progress: 100, uploadId } : i)))
-          tusUploadsRef.current.delete(item.id)
+          setItems((prev) => prev.map((i) => (i.id === item.id ? { ...i, status: 'completed', progress: 100 } : i)))
           resetTusAuthRetry(uploadRef.current)
-          clearFileContext(item.file)
-          clearUploadMetadata(item.file)
-          clearTUSFingerprint(item.file)
           resolve(true)
         },
 
         onError: (error) => {
           const errorMessage = getTusUploadErrorMessage(error)
-          setItems((prev) => prev.map((i) => (i.id === item.id ? { ...i, status: 'error', error: errorMessage, uploadId } : i)))
-          tusUploadsRef.current.delete(item.id)
+          setItems((prev) => prev.map((i) => (i.id === item.id ? { ...i, status: 'error', error: errorMessage } : i)))
           resetTusAuthRetry(uploadRef.current)
-          clearUploadMetadata(item.file)
-          clearTUSFingerprint(item.file)
           fetch(`/api/share/${shareSlug}/project-uploads?uploadId=${uploadId}`, {
             method: 'DELETE',
             headers: { 'Authorization': `Bearer ${shareToken}` },
@@ -236,11 +199,7 @@ export default function ReverseShareUploadPanel({
       })
 
       uploadRef.current = tusUpload
-      tusUploadsRef.current.set(item.id, tusUpload)
-      tusUpload.findPreviousUploads().then((previousUploads) => {
-        if (previousUploads.length > 0) tusUpload.resumeFromPreviousUpload(previousUploads[0])
-        tusUpload.start()
-      })
+      tusUpload.start()
       } // end TUS else block
     })
   }
@@ -249,17 +208,14 @@ export default function ReverseShareUploadPanel({
     const pending = items.filter((i) => i.status === 'pending')
     if (pending.length === 0) return
     setIsUploading(true)
+    let anyFailed = false
     for (const item of pending) {
       setItems((prev) => prev.map((i) => (i.id === item.id ? { ...i, status: 'uploading' } : i)))
-      await uploadFile(item)
+      if (!(await uploadFile(item))) anyFailed = true
     }
     setIsUploading(false)
-    // Only show success banner when no files ended in error
-    setItems((prev) => {
-      const hasErrors = prev.some((i) => i.status === 'error')
-      setAllDone(!hasErrors)
-      return prev
-    })
+    // The list cannot change during a run, so the rows that were not uploaded just now still hold these statuses
+    setAllDone(!anyFailed && !items.some((i) => i.status === 'error'))
   }
 
   const handleDone = () => {
@@ -271,14 +227,7 @@ export default function ReverseShareUploadPanel({
   const handleOpenChange = (next: boolean) => {
     if (!next && isUploading) return
     setOpen(next)
-    if (!next && !isUploading) {
-      if (storageProvider === 's3') {
-        s3AbortKeysRef.current.forEach((key) => abortS3Upload(key).catch(() => {}))
-        s3AbortKeysRef.current.clear()
-      } else {
-        tusUploadsRef.current.forEach((u) => u.abort(true))
-        tusUploadsRef.current.clear()
-      }
+    if (!next) {
       setItems([])
       setAllDone(false)
     }
@@ -391,12 +340,12 @@ export default function ReverseShareUploadPanel({
                       <span className="text-xs text-muted-foreground shrink-0">{formatFileSize(item.file.size)}</span>
                     )}
 
-                    {item.status === 'error' && (
+                    {!isUploading && item.status === 'error' && (
                       <button type="button" onClick={() => retryFile(item.id)} className="shrink-0 p-0.5 rounded hover:bg-accent hover:text-accent-foreground text-muted-foreground" title={tc('retry')}>
                         <RotateCcw className="w-3.5 h-3.5" />
                       </button>
                     )}
-                    {(item.status === 'pending' || item.status === 'error') && (
+                    {!isUploading && (item.status === 'pending' || item.status === 'error') && (
                       <button type="button" onClick={() => removeFile(item.id)} className="shrink-0 p-0.5 rounded hover:bg-accent hover:text-accent-foreground text-muted-foreground">
                         <X className="w-3.5 h-3.5" />
                       </button>

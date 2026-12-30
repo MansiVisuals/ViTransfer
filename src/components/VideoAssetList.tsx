@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useMemo } from 'react'
 import { useTranslations } from 'next-intl'
 import {
   FileImage,
@@ -24,7 +24,9 @@ import {
 import { Button } from './ui/button'
 import { formatFileSize } from '@/lib/utils'
 import { apiFetch, apiDelete, apiPost } from '@/lib/api-client'
-import { AssetCopyMoveModal } from './AssetCopyMoveModal'
+import { formatAssetCategory } from '@/lib/asset-validation'
+import { triggerDownload } from '@/lib/trigger-download'
+import { AssetCopyModal } from './AssetCopyModal'
 
 interface VideoAsset {
   id: string
@@ -32,6 +34,7 @@ interface VideoAsset {
   fileSize: string
   fileType: string
   category: string | null
+  storagePath?: string
   uploadedBy: string | null
   createdAt: string
 }
@@ -43,10 +46,9 @@ interface VideoAssetListProps {
   projectId: string
   onAssetDeleted?: () => void
   refreshTrigger?: number // Used to trigger refetch from parent
-  defaultCollapsed?: boolean // Default: true - collapsed by default
 }
 
-export function VideoAssetList({ videoId, videoName, versionLabel, projectId, onAssetDeleted, refreshTrigger, defaultCollapsed = true }: VideoAssetListProps) {
+export function VideoAssetList({ videoId, videoName, versionLabel, projectId, onAssetDeleted, refreshTrigger }: VideoAssetListProps) {
   const t = useTranslations('videos')
   const [assets, setAssets] = useState<VideoAsset[]>([])
   const [loading, setLoading] = useState(true)
@@ -55,8 +57,9 @@ export function VideoAssetList({ videoId, videoName, versionLabel, projectId, on
   const [showCopyModal, setShowCopyModal] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [currentThumbnailPath, setCurrentThumbnailPath] = useState<string | null>(null)
-  const [isExpanded, setIsExpanded] = useState(!defaultCollapsed)
+  const [isExpanded, setIsExpanded] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
+  const selectedIdList = useMemo(() => Array.from(selectedIds), [selectedIds])
   const [bulkDownloading, setBulkDownloading] = useState(false)
   const [bulkDeleting, setBulkDeleting] = useState(false)
 
@@ -99,6 +102,12 @@ export function VideoAssetList({ videoId, videoName, versionLabel, projectId, on
     // Delete in background without blocking UI
     apiDelete(`/api/videos/${videoId}/assets/${assetId}`)
       .then(() => {
+        setSelectedIds(prev => {
+          if (!prev.has(assetId)) return prev
+          const next = new Set(prev)
+          next.delete(assetId)
+          return next
+        })
         // Notify parent component
         if (onAssetDeleted) {
           onAssetDeleted()
@@ -114,11 +123,6 @@ export function VideoAssetList({ videoId, videoName, versionLabel, projectId, on
       })
   }
 
-  const getCategoryLabel = (category: string | null) => {
-    if (!category) return t('other')
-    return category.charAt(0).toUpperCase() + category.slice(1)
-  }
-
   const canSetAsThumbnail = (asset: VideoAsset) => {
     const fileType = asset.fileType?.toLowerCase() || ''
     const fileName = asset.fileName.toLowerCase()
@@ -129,10 +133,6 @@ export function VideoAssetList({ videoId, videoName, versionLabel, projectId, on
     const allowedThumbnailExtensions = ['.jpg', '.jpeg', '.png']
 
     return allowedThumbnailMimeTypes.includes(fileType) || allowedThumbnailExtensions.includes(ext)
-  }
-
-  const formatFileSizeBigInt = (bytes: string) => {
-    return formatFileSize(Number(bytes))
   }
 
   const getAssetIcon = (asset: VideoAsset) => {
@@ -165,7 +165,7 @@ export function VideoAssetList({ videoId, videoName, versionLabel, projectId, on
     }
 
     if (
-      category === 'caption' ||
+      category === 'subtitle' ||
       fileName.endsWith('.srt') ||
       fileName.endsWith('.vtt') ||
       fileName.endsWith('.txt') ||
@@ -177,18 +177,7 @@ export function VideoAssetList({ videoId, videoName, versionLabel, projectId, on
     return <File className="h-5 w-5 text-muted-foreground flex-shrink-0" />
   }
 
-  const triggerDownload = (url: string) => {
-    const link = document.createElement('a')
-    link.href = url
-    link.download = ''
-    link.rel = 'noopener'
-    link.style.display = 'none'
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
-  }
-
-  const handleDownload = async (assetId: string, _fileName: string) => {
+  const handleDownload = async (assetId: string) => {
     // Generate download token in background without blocking UI
     apiFetch(`/api/videos/${videoId}/assets/${assetId}/download-token`, {
       method: 'POST'
@@ -207,7 +196,7 @@ export function VideoAssetList({ videoId, videoName, versionLabel, projectId, on
       })
   }
 
-  const handleSetThumbnail = async (assetId: string, fileName: string) => {
+  const handleSetThumbnail = async (assetId: string) => {
     // Find the asset to check if it's currently active
     const asset = assets.find(a => a.id === assetId)
     const isCurrent = asset ? isCurrentThumbnail(asset) : false
@@ -290,11 +279,9 @@ export function VideoAssetList({ videoId, videoName, versionLabel, projectId, on
     if (onAssetDeleted) onAssetDeleted()
   }
 
+  // Setting an asset as thumbnail stores the asset's storage path on the video
   const isCurrentThumbnail = (asset: VideoAsset) => {
-    if (!currentThumbnailPath) return false
-    // Check if this asset's storage path matches the video's thumbnailPath
-    // The thumbnailPath might be a relative path, so we need to check if it contains the asset info
-    return currentThumbnailPath.includes(asset.id) || currentThumbnailPath.includes(asset.fileName)
+    return !!currentThumbnailPath && asset.storagePath === currentThumbnailPath
   }
 
   if (loading) {
@@ -398,9 +385,9 @@ export function VideoAssetList({ videoId, videoName, versionLabel, projectId, on
               <div className="flex-1 min-w-0">
                 <p className="text-sm font-medium truncate">{asset.fileName}</p>
                 <div className="flex gap-3 text-xs text-muted-foreground items-center">
-                  <span>{formatFileSizeBigInt(asset.fileSize)}</span>
+                  <span>{formatFileSize(Number(asset.fileSize))}</span>
                   <span>•</span>
-                  <span>{getCategoryLabel(asset.category)}</span>
+                  <span>{formatAssetCategory(asset.category, t('other'))}</span>
                   {asset.uploadedBy === 'client' && (
                     <span className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium bg-primary/10 text-primary">
                       {t('clientUpload')}
@@ -414,7 +401,7 @@ export function VideoAssetList({ videoId, videoName, versionLabel, projectId, on
                     type="button"
                     variant="ghost"
                     size="icon"
-                    onClick={() => handleSetThumbnail(asset.id, asset.fileName)}
+                    onClick={() => handleSetThumbnail(asset.id)}
                     disabled={settingThumbnail === asset.id}
                     title={isCurrentThumbnail(asset) ? t('removeCustomThumbnail') : t('setAsThumbnail')}
                   >
@@ -429,7 +416,7 @@ export function VideoAssetList({ videoId, videoName, versionLabel, projectId, on
                   type="button"
                   variant="ghost"
                   size="icon"
-                  onClick={() => handleDownload(asset.id, asset.fileName)}
+                  onClick={() => handleDownload(asset.id)}
                   title={t('downloadAsset')}
                 >
                   <Download className="h-4 w-4 text-primary" />
@@ -455,12 +442,12 @@ export function VideoAssetList({ videoId, videoName, versionLabel, projectId, on
         </div>
       </div>
 
-      <AssetCopyMoveModal
+      <AssetCopyModal
         currentVideoId={videoId}
         currentVideoName={videoName}
         currentVersionLabel={versionLabel}
         projectId={projectId}
-        preSelectedAssetIds={Array.from(selectedIds)}
+        assetIds={selectedIdList}
         isOpen={showCopyModal}
         onClose={() => setShowCopyModal(false)}
         onComplete={() => {

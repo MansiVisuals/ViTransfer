@@ -180,29 +180,6 @@
     @apply bg-destructive text-destructive-foreground;
   }
 
-  .btn-warning {
-    @apply bg-warning text-warning-foreground;
-  }
-
-  .btn-info {
-    @apply bg-info text-info-foreground;
-  }
-
-  /* Glass effect with blur */
-  .glass {
-    @apply backdrop-blur-xl bg-opacity-80;
-  }
-
-  /* Elevated card style */
-  .card-elevated {
-    @apply bg-card rounded-xl shadow-md border border-border/50;
-  }
-
-  /* Focus ring style */
-  .focus-ring {
-    @apply focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2 focus:ring-offset-background;
-  }
-
   /* Normalize date inputs to match other inputs on mobile */
   input[type="date"] {
     @apply appearance-none;
@@ -308,18 +285,6 @@
     }
     100% {
       background-position: 28px 0;
-    }
-  }
-
-  /* Slow blink animation for attention */
-  @keyframes blink {
-    0%, 100% {
-      opacity: 1;
-      transform: scale(1);
-    }
-    50% {
-      opacity: 0.5;
-      transform: scale(1.1);
     }
   }
 }

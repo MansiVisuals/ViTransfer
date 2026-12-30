@@ -1,5 +1,6 @@
 'use client'
 
+import { memo } from 'react'
 import { useTranslations } from 'next-intl'
 import { Comment } from '@prisma/client'
 import { Clock, Trash2, Brush } from 'lucide-react'
@@ -39,10 +40,14 @@ function sanitizeContent(content: string): string {
     ALLOWED_ATTR: ['href', 'target', 'rel'],
     ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto):)/i, // Only allow https://, http://, mailto: URLs
     ALLOW_DATA_ATTR: false,
-    ADD_ATTR: ['rel'], // Add rel="noopener noreferrer" to all links for security
     FORCE_BODY: true, // Parse content as body to prevent context-breaking attacks
   })
 }
+
+// Memoized on the content string: the list re-renders on every keystroke in the comment box
+const CommentHtml = memo(function CommentHtml({ content, className }: { content: string; className: string }) {
+  return <div className={className} dangerouslySetInnerHTML={{ __html: sanitizeContent(content) }} />
+})
 
 export default function MessageBubble({
   comment,
@@ -121,10 +126,7 @@ export default function MessageBubble({
             )}
 
             <div className="text-base text-foreground whitespace-pre-wrap break-words leading-relaxed">
-              <div
-                className="[&>p]:m-0"
-                dangerouslySetInnerHTML={{ __html: sanitizeContent(comment.content) }}
-              />
+              <CommentHtml content={comment.content} className="[&>p]:m-0" />
             </div>
 
             {(comment as any).assets && (comment as any).assets.length > 0 && (
@@ -193,9 +195,9 @@ export default function MessageBubble({
                       </button>
                     )}
                   </div>
-                  <div
+                  <CommentHtml
+                    content={reply.content}
                     className="text-base text-foreground whitespace-pre-wrap break-words leading-relaxed [&>p]:m-0"
-                    dangerouslySetInnerHTML={{ __html: sanitizeContent(reply.content) }}
                   />
                   {(reply as any).assets && (reply as any).assets.length > 0 && (
                     <CommentAttachments

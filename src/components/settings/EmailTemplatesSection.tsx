@@ -3,6 +3,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import { Mail, ChevronRight, RotateCcw, Save, Eye, Code, Copy, Check, AlertCircle, X, Braces, Building2, Image, Type, EyeOff } from 'lucide-react'
 import { apiFetch } from '@/lib/api-client'
+import { copyToClipboard } from '@/lib/clipboard'
 import { Label } from '@/components/ui/label'
 import { useTranslations } from 'next-intl'
 import { logError } from '@/lib/logging'
@@ -30,7 +31,13 @@ interface EmailTemplatesEditorProps {
   setEmailHeaderStyle: (value: string) => void
 }
 
-// Embedded component for use inside AppearanceSection
+// The API answers failures with a localized, specific message
+async function readApiError(res: Response, fallback: string): Promise<string> {
+  const data = await res.json().catch(() => null)
+  return typeof data?.error === 'string' && data.error ? data.error : fallback
+}
+
+// Embedded component for use inside BrandingSection
 export function EmailTemplatesEditor({ emailHeaderStyle, setEmailHeaderStyle }: EmailTemplatesEditorProps) {
   const t = useTranslations('settings.emailTemplates')
   const tc = useTranslations('common')
@@ -45,6 +52,7 @@ export function EmailTemplatesEditor({ emailHeaderStyle, setEmailHeaderStyle }: 
   const [editBody, setEditBody] = useState('')
   const [saving, setSaving] = useState(false)
   const [saveSuccess, setSaveSuccess] = useState(false)
+  const [actionError, setActionError] = useState('')
 
   // Preview state
   const [previewHtml, setPreviewHtml] = useState('')
@@ -89,6 +97,7 @@ export function EmailTemplatesEditor({ emailHeaderStyle, setEmailHeaderStyle }: 
     setEditMode(true)
     setShowPreview(false)
     setSaveSuccess(false)
+    setActionError('')
   }, [])
 
   // Generate preview
@@ -96,6 +105,8 @@ export function EmailTemplatesEditor({ emailHeaderStyle, setEmailHeaderStyle }: 
     if (!selectedTemplate) return
 
     setPreviewLoading(true)
+    setActionError('')
+    let failureMessage = t('failedToGeneratePreview')
     try {
       const res = await apiFetch('/api/settings/email-templates/preview', {
         method: 'POST',
@@ -107,17 +118,21 @@ export function EmailTemplatesEditor({ emailHeaderStyle, setEmailHeaderStyle }: 
         }),
       })
 
-      if (!res.ok) throw new Error('Failed to generate preview')
+      if (!res.ok) {
+        failureMessage = await readApiError(res, failureMessage)
+        throw new Error(failureMessage)
+      }
       const data = await res.json()
       setPreviewHtml(data.html)
       setPreviewSubject(data.subject)
       setShowPreview(true)
     } catch (err) {
+      setActionError(failureMessage)
       logError('Preview error:', err)
     } finally {
       setPreviewLoading(false)
     }
-  }, [selectedTemplate, editSubject, editBody])
+  }, [selectedTemplate, editSubject, editBody, t])
 
   // Save template
   const handleSave = useCallback(async () => {
@@ -125,6 +140,8 @@ export function EmailTemplatesEditor({ emailHeaderStyle, setEmailHeaderStyle }: 
 
     setSaving(true)
     setSaveSuccess(false)
+    setActionError('')
+    let failureMessage = t('failedToSaveTemplate')
     try {
       const res = await apiFetch(`/api/settings/email-templates/${selectedTemplate.type}`, {
         method: 'PUT',
@@ -135,7 +152,10 @@ export function EmailTemplatesEditor({ emailHeaderStyle, setEmailHeaderStyle }: 
         }),
       })
 
-      if (!res.ok) throw new Error('Failed to save template')
+      if (!res.ok) {
+        failureMessage = await readApiError(res, failureMessage)
+        throw new Error(failureMessage)
+      }
 
       setSaveSuccess(true)
 
@@ -153,23 +173,29 @@ export function EmailTemplatesEditor({ emailHeaderStyle, setEmailHeaderStyle }: 
 
       setTimeout(() => setSaveSuccess(false), 3000)
     } catch (err) {
+      setActionError(failureMessage)
       logError('Save error:', err)
     } finally {
       setSaving(false)
     }
-  }, [selectedTemplate, editSubject, editBody])
+  }, [selectedTemplate, editSubject, editBody, t])
 
   // Reset template to default
   const handleReset = useCallback(async () => {
     if (!selectedTemplate) return
     if (!confirm(t('resetConfirm'))) return
 
+    setActionError('')
+    let failureMessage = t('failedToResetTemplate')
     try {
       const res = await apiFetch(`/api/settings/email-templates/${selectedTemplate.type}`, {
         method: 'DELETE',
       })
 
-      if (!res.ok) throw new Error('Failed to reset template')
+      if (!res.ok) {
+        failureMessage = await readApiError(res, failureMessage)
+        throw new Error(failureMessage)
+      }
       const data = await res.json()
 
       setEditSubject(data.subject)
@@ -187,13 +213,14 @@ export function EmailTemplatesEditor({ emailHeaderStyle, setEmailHeaderStyle }: 
         prev ? { ...prev, subject: data.subject, bodyContent: data.bodyContent, isCustom: false } : null
       )
     } catch (err) {
+      setActionError(failureMessage)
       logError('Reset error:', err)
     }
   }, [selectedTemplate, t])
 
   // Copy placeholder to clipboard
-  const handleCopyPlaceholder = useCallback((placeholder: string) => {
-    navigator.clipboard.writeText(placeholder)
+  const handleCopyPlaceholder = useCallback(async (placeholder: string) => {
+    if (!(await copyToClipboard(placeholder))) return
     setCopiedPlaceholder(placeholder)
     setTimeout(() => setCopiedPlaceholder(null), 2000)
   }, [])
@@ -203,6 +230,7 @@ export function EmailTemplatesEditor({ emailHeaderStyle, setEmailHeaderStyle }: 
     setEditMode(false)
     setSelectedTemplate(null)
     setShowPreview(false)
+    setActionError('')
   }, [])
 
   // Group templates by category
@@ -515,6 +543,13 @@ export function EmailTemplatesEditor({ emailHeaderStyle, setEmailHeaderStyle }: 
             
             {/* Modal Body */}
             <div className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-3 sm:space-y-4">
+              {actionError && (
+                <div className="flex items-center gap-2 p-3 bg-destructive/10 border border-destructive/20 rounded-md text-sm text-destructive">
+                  <AlertCircle className="w-4 h-4 flex-shrink-0" />
+                  {actionError}
+                </div>
+              )}
+
               {/* Subject line */}
               <div className="space-y-1.5 sm:space-y-2">
                 <label className="text-sm font-medium">{t('subjectLine')}</label>

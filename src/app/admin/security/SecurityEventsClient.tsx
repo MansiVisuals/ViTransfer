@@ -56,6 +56,7 @@ interface SecurityEventsResponse {
     type: string
     count: number
   }>
+  blockedTotal: number
 }
 
 interface RateLimitEntry {
@@ -80,9 +81,10 @@ export default function SecurityEventsClient() {
   const [events, setEvents] = useState<SecurityEvent[]>([])
   const [pagination, setPagination] = useState({ page: 1, limit: DEFAULT_PAGE_SIZE, total: 0, pages: 0 })
   const [stats, setStats] = useState<Array<{ type: string; count: number }>>([])
+  const [blockedTotal, setBlockedTotal] = useState(0)
   const [loading, setLoading] = useState(true)
   const [deleting, setDeleting] = useState(false)
-  const [typeFilter, setTypeFilter] = useState<Set<string> | null>(null) // null = not initialized yet
+  const [typeFilter, setTypeFilter] = useState<Set<string> | null>(null) // null = all types, including ones that appear later
   const [severityFilter, setSeverityFilter] = useState<Set<string>>(new Set(SEVERITY_OPTIONS.map(o => o.value)))
   const [expandedDetails, setExpandedDetails] = useState<Set<string>>(new Set())
   const [rateLimits, setRateLimits] = useState<RateLimitEntry[]>([])
@@ -101,9 +103,10 @@ export default function SecurityEventsClient() {
   const loadEvents = useCallback(async () => {
     setLoading(true)
     try {
-      // If filters are initialized but empty, show no results
+      // An empty selection matches nothing
       if ((typeFilter !== null && typeFilter.size === 0) || severityFilter.size === 0) {
         setEvents([])
+        setBlockedTotal(0)
         setPagination(p => ({ ...p, total: 0, pages: 0 }))
         setLoading(false)
         return
@@ -115,7 +118,7 @@ export default function SecurityEventsClient() {
       })
 
       // Send comma-separated values if filtering (not showing all)
-      if (typeFilter !== null && typeFilter.size > 0 && typeFilter.size < stats.length) {
+      if (typeFilter !== null) {
         params.append('type', Array.from(typeFilter).join(','))
       }
       if (severityFilter.size > 0 && severityFilter.size < SEVERITY_OPTIONS.length) {
@@ -126,20 +129,24 @@ export default function SecurityEventsClient() {
       if (!response.ok) throw new Error(t('failedToLoadEvents'))
 
       const data: SecurityEventsResponse = await response.json()
+
+      // The requested page can lie past the end once events were deleted
+      const lastPage = Math.max(1, data.pagination.pages)
+      if (data.pagination.page > lastPage) {
+        setPagination(p => ({ ...p, page: lastPage }))
+        return
+      }
+
       setEvents(data.events)
       setPagination(data.pagination)
       setStats(data.stats)
-
-      // Initialize type filter with all types on first load only
-      if (typeFilter === null && data.stats.length > 0) {
-        setTypeFilter(new Set(data.stats.map(s => s.type)))
-      }
+      setBlockedTotal(data.blockedTotal ?? 0)
     } catch (error) {
       logError('Error loading security events:', error)
     } finally {
       setLoading(false)
     }
-  }, [pagination.page, pagination.limit, typeFilter, severityFilter, stats.length, SEVERITY_OPTIONS.length, t])
+  }, [pagination.page, pagination.limit, typeFilter, severityFilter, SEVERITY_OPTIONS.length, t])
 
   const loadRateLimits = useCallback(async () => {
     try {
@@ -236,7 +243,11 @@ export default function SecurityEventsClient() {
       })
 
       alert(data.message)
-      loadEvents()
+      if (pagination.page === 1) {
+        loadEvents()
+      } else {
+        setPagination(p => ({ ...p, page: 1 }))
+      }
     } catch (error) {
       alert(t('failedToDeleteEvents'))
     } finally {
@@ -264,15 +275,21 @@ export default function SecurityEventsClient() {
                 key: 'type',
                 label: t('eventType'),
                 options: stats.map(s => ({ value: s.type, label: formatSecurityEventType(s.type) })),
-                selected: typeFilter ?? new Set(),
-                onChange: setTypeFilter,
+                selected: typeFilter ?? new Set(stats.map(s => s.type)),
+                onChange: (selected) => {
+                  setTypeFilter(stats.every(s => selected.has(s.type)) ? null : selected)
+                  setPagination(p => ({ ...p, page: 1 }))
+                },
               },
               {
                 key: 'severity',
                 label: t('severity'),
                 options: SEVERITY_OPTIONS,
                 selected: severityFilter,
-                onChange: setSeverityFilter,
+                onChange: (selected) => {
+                  setSeverityFilter(selected)
+                  setPagination(p => ({ ...p, page: 1 }))
+                },
               },
             ]}
           />
@@ -336,7 +353,7 @@ export default function SecurityEventsClient() {
               </div>
               <div className="min-w-0">
                 <p className="text-xs text-muted-foreground">{t('blocked')}</p>
-                <p className="text-base font-semibold tabular-nums">{events.filter(e => e.wasBlocked).length}</p>
+                <p className="text-base font-semibold tabular-nums">{blockedTotal.toLocaleString()}</p>
               </div>
             </div>
           </div>
@@ -508,7 +525,7 @@ export default function SecurityEventsClient() {
                 </div>
                 <Button
                   onClick={(e) => { e.stopPropagation(); setPagination(p => ({ ...p, page: p.page + 1 })) }}
-                  disabled={pagination.page === pagination.pages || loading}
+                  disabled={pagination.page >= pagination.pages || loading}
                   variant="outline"
                   size="sm"
                 >
